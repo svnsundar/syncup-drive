@@ -10,7 +10,9 @@ manual token is ever requested.
 
 from __future__ import annotations
 
+import json
 import logging
+import urllib.parse
 from typing import Any
 
 import voluptuous as vol
@@ -71,6 +73,41 @@ _LOGGER = logging.getLogger(__name__)
 # Form-only field keys (never persisted).
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
+CONF_REDIRECT_URL = "redirect_url"
+
+
+def _extract_session_from_redirect(pasted: str) -> tuple[str, str] | None:
+    """Pull ``(sso_session_id, user_id)`` out of the browser-login redirect.
+
+    After the user signs in, T-Mobile redirects to
+    ``https://localhost?access_token=<URL-encoded JSON>&state=...``. That JSON holds a
+    verified ``sso_session_id`` and ``user_id`` (prefixed ``uid:``). Accepts the full
+    redirect URL, just its query string, or the decoded ``access_token`` JSON object.
+    """
+    text = (pasted or "").strip()
+    if not text:
+        return None
+    obj: Any = None
+    try:
+        if "access_token=" in text:
+            query = text.split("?", 1)[1] if "?" in text else text
+            params = urllib.parse.parse_qs(query)
+            raw = params.get("access_token", [None])[0]
+            if raw is not None:
+                obj = json.loads(raw)
+        elif text.startswith("{"):
+            obj = json.loads(text)
+    except (ValueError, IndexError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    sso = obj.get("sso_session_id")
+    user_id = str(obj.get("user_id") or "")
+    if user_id.startswith("uid:"):
+        user_id = user_id[4:]
+    if not isinstance(sso, str) or not sso or not user_id:
+        return None
+    return sso, user_id
 
 
 def _password_selector() -> TextSelector:
@@ -227,36 +264,55 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
             )
         return self.async_show_form(step_id=step, data_schema=schema, errors=errors)
 
-    # --- step 2: guided MFA ------------------------------------------------------
+    # --- step 2: browser-assisted verification -----------------------------------
 
     async def async_step_mfa(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Wait for the user to complete MFA, then exchange the sso_session."""
+        """Finish sign-in in a browser, then mint HA's token from the pasted result.
+
+        T-Mobile's verification (SMS code, push, biometric, Akamai bot-check) can't be
+        driven from Home Assistant, so the user completes it in a normal browser. That
+        browser lands on ``https://localhost?access_token=…`` (which won't load — the
+        URL is just read from the address bar) carrying a verified ``sso_session_id``.
+        We exchange that session with HA's own self-provisioned DAT, so the resulting
+        id_token is bound to HA's key.
+        """
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            session = async_get_clientsession(self.hass)
-            try:
-                minted = await async_mint_id_token(
-                    session,
-                    TLIFE_DAT_BASE_URL,
-                    dat=self._pending[CONF_DAT],
-                    device_id_b64=self._pending[CONF_DAT_DEVICE_ID],
-                    user_id=self._pending[CONF_USER_ID],
-                    sso_session_id=self._pending[CONF_SSO_SESSION_ID],
-                    rsa_private_key=DeviceKeyMaterial.from_pems(
-                        self._pending[CONF_POP_PRIVATE_KEY],
-                        self._pending[CONF_DH_PRIVATE_KEY],
-                    ).rsa_private,
-                )
-            except (RuntimeError, ValueError) as err:
-                _LOGGER.warning("SyncUP DRIVE post-MFA token exchange failed: %s", err)
-                errors["base"] = "mfa_incomplete"
+            extracted = _extract_session_from_redirect(
+                user_input.get(CONF_REDIRECT_URL, "")
+            )
+            if extracted is None:
+                errors["base"] = "invalid_redirect"
             else:
-                return self._async_finalize(minted.id_token, minted.sso_session_id)
+                sso_session_id, user_id = extracted
+                session = async_get_clientsession(self.hass)
+                try:
+                    minted = await async_mint_id_token(
+                        session,
+                        TLIFE_DAT_BASE_URL,
+                        dat=self._pending[CONF_DAT],
+                        device_id_b64=self._pending[CONF_DAT_DEVICE_ID],
+                        user_id=user_id,
+                        sso_session_id=sso_session_id,
+                        rsa_private_key=DeviceKeyMaterial.from_pems(
+                            self._pending[CONF_POP_PRIVATE_KEY],
+                            self._pending[CONF_DH_PRIVATE_KEY],
+                        ).rsa_private,
+                    )
+                except (RuntimeError, ValueError) as err:
+                    _LOGGER.warning(
+                        "SyncUP DRIVE token exchange after browser sign-in failed: %s", err
+                    )
+                    errors["base"] = "mfa_incomplete"
+                else:
+                    # Use the verified identity for the stored entry.
+                    self._pending[CONF_USER_ID] = user_id
+                    return self._async_finalize(minted.id_token, minted.sso_session_id)
 
-        schema = vol.Schema({vol.Optional("confirm", default=True): BooleanSelector()})
+        schema = vol.Schema({vol.Required(CONF_REDIRECT_URL, default=""): TextSelector()})
         return self.async_show_form(
             step_id="mfa",
             data_schema=schema,
