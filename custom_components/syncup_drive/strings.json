@@ -57,7 +57,9 @@
           "token_scope": "OAuth2 scope (optional)",
           "originator_token": "T-Life originator token (x-auth-originator; optional, defaults to access token)",
           "subscription_key": "T-Life subscription key (x-subscription-key; optional)",
-          "pop_private_key": "Device PoP private key (PEM; leave blank to generate a new key)"
+          "pop_private_key": "Device PoP private key (PEM; leave blank to generate a new key)",
+          "sso_session_id": "T-Life sso_session (enables re-auth without full login; optional)",
+          "user_id": "T-Mobile line / user id for sso refresh (optional)"
         }
       },
       "reauth_confirm": {
@@ -65,7 +67,8 @@
         "description": "Your API token was rejected or expired. Enter updated credentials to resume polling.",
         "data": {
           "token": "Bearer / access token",
-          "refresh_token": "OAuth2 refresh token"
+          "refresh_token": "OAuth2 refresh token",
+          "sso_session_id": "Fresh sso_session (optional)"
         }
       }
     },

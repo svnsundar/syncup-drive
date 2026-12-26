@@ -39,13 +39,67 @@ See [`docs/TLIFE_RECON_FINDINGS.md`](docs/TLIFE_RECON_FINDINGS.md) for the full 
 
 ---
 
-## Installation (HACS)
+## Installation
+
+### Option A — HACS (recommended)
 
 1. Open **HACS → Integrations** in Home Assistant.
 2. Open the menu (**⋮**) → **Custom repositories**.
 3. Add `https://github.com/svnsundar/syncup-drive` as category **Integration**.
-4. Install **SyncUP DRIVE (T-Life)** and restart Home Assistant.
+4. Install **SyncUP DRIVE (T-Life)** (HACS lists the tagged releases) and restart Home Assistant.
 5. Go to **Settings → Devices & Services → Add Integration → SyncUP DRIVE** and choose your mode (`Demo`, `Webhook`, or `T-Life API Profile`).
+
+### Option B — Manual
+
+1. Download `syncup_drive.zip` from the latest [GitHub release](https://github.com/svnsundar/syncup-drive/releases).
+2. Unzip into `config/custom_components/syncup_drive/` (so `manifest.json` sits at that path).
+3. Restart Home Assistant, then add the integration as in step 5 above.
+
+> Each merge to `main` that bumps the manifest version automatically publishes a new
+> tagged release (see [`.github/workflows/release.yml`](.github/workflows/release.yml)).
+
+### Try it with zero setup
+
+Pick **Demo** mode first — it creates two simulated vehicles with moving telemetry and
+no credentials, so you can build dashboards/automations immediately. Switch to
+**T-Life API Profile** once you have your credentials (below).
+
+---
+
+## Connecting to your real vehicle (T-Life API Profile → `tlife_pop`)
+
+The live backend requires an **access token** plus a **device key** that signs every
+request (see [Auth modes](#auth-modes-for-tlife_api) and `docs/TLIFE_RECON_FINDINGS.md`).
+You supply these from your **own** captured session:
+
+1. Capture a decrypted T-Life session on your own phone/account — follow
+   [`docs/API_DISCOVERY.md`](docs/API_DISCOVERY.md) (mitmproxy/PCAPdroid; the capture
+   filter already targets the right hosts). Exercise the SyncUP DRIVE vehicle so the
+   `t-life.t-mobile.com/syncup/v3/auth/*` calls appear.
+2. From a request to `t-life.t-mobile.com`, copy:
+   - the **`authorization`** header value → **access token** (valid ~8 days), and
+   - the **`x-subscription-key`** header → subscription key (optional but recommended).
+3. Extract the **device PoP private key** that token is bound to. On a rooted device
+   it lives in the SyncUP SDK's `com.tmobile.asdk.popsigning.sdk_key_pair_encrypted_sp`
+   encrypted preferences; export it as PKCS#8 PEM. (This key is why the token alone
+   isn't enough — HA re-signs each request with it.)
+4. Add the integration → **T-Life API Profile** → auth mode **`tlife_pop`**, and paste
+   the access token, subscription key, and the device key PEM. Leave `base_url` as the
+   default (`https://t-life.t-mobile.com/`).
+
+When the ~8-day token lapses, Home Assistant marks the entry as needing attention and
+opens a **Re-authenticate** prompt — just paste a fresh token (optionally an
+`sso_session`) without reconfiguring anything else.
+
+> **About fully native in-app login (T-Mobile ID + MFA):** this is **not** built in,
+> and can't be from the current reverse-engineering. Two protocol pieces are not
+> reproduced: `dat/v2/token`'s AES-encrypted `Device_Attributes` blob (needed to mint
+> an API token bound to a key *Home Assistant* generated), and T-Mobile's native
+> NokNok MFA/ID-verification webview (`display=sdk`, `redirect_uri=https://localhost`),
+> which a browser-based flow can't complete or intercept. Until those are solved, the
+> supported path is the captured-session flow above. The `sso_session` re-auth call is
+> implemented (`tlife_auth.refresh_via_sso`) but, per the capture, returns a
+> wrong-audience token, so it is not wired in as the API token.
 
 ---
 

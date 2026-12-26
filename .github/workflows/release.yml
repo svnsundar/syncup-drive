@@ -1,0 +1,59 @@
+name: Release
+
+# Cuts a versioned GitHub release whenever the integration's manifest version
+# gains a new value on main (i.e. when a PR that bumped the version is merged).
+# HACS installs from these tags; the attached zip also supports manual install.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read manifest version
+        id: version
+        run: |
+          version="$(jq -r '.version' custom_components/syncup_drive/manifest.json)"
+          if [ -z "$version" ] || [ "$version" = "null" ]; then
+            echo "::error::manifest.json has no version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether the tag already exists
+        id: tag
+        run: |
+          if git rev-parse "refs/tags/${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Tag ${{ steps.version.outputs.tag }} already exists — skipping release."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build integration zip (HACS content root)
+        if: steps.tag.outputs.exists == 'false'
+        run: |
+          cd custom_components/syncup_drive
+          zip -r "$GITHUB_WORKSPACE/syncup_drive.zip" . \
+            -x '*.pyc' -x '*/__pycache__/*' -x '__pycache__/*'
+
+      - name: Create release
+        if: steps.tag.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            --title "${{ steps.version.outputs.tag }}" \
+            --generate-notes \
+            --target "${{ github.sha }}" \
+            syncup_drive.zip

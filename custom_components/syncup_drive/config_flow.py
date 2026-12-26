@@ -59,10 +59,12 @@ from .const import (
     CONF_REFRESH_TOKEN,
     CONF_REQUEST_TIMEOUT,
     CONF_SCAN_INTERVAL,
+    CONF_SSO_SESSION_ID,
     CONF_SUBSCRIPTION_KEY,
     CONF_TOKEN,
     CONF_TOKEN_SCOPE,
     CONF_TOKEN_URL,
+    CONF_USER_ID,
     CONF_VEHICLES_ENDPOINT,
     CONF_VERIFY_SSL,
     CONF_WEBHOOK_ID,
@@ -465,6 +467,10 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_SUBSCRIPTION_KEY: (
                             user_input.get(CONF_SUBSCRIPTION_KEY) or ""
                         ).strip(),
+                        CONF_SSO_SESSION_ID: (
+                            user_input.get(CONF_SSO_SESSION_ID) or ""
+                        ).strip(),
+                        CONF_USER_ID: (user_input.get(CONF_USER_ID) or "").strip(),
                         CONF_POP_PRIVATE_KEY: pem,
                     }
                 )
@@ -478,6 +484,8 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_TOKEN, default=""): _password_selector(),
                 vol.Optional(CONF_ORIGINATOR_TOKEN, default=""): _password_selector(),
                 vol.Optional(CONF_SUBSCRIPTION_KEY, default=""): _password_selector(),
+                vol.Optional(CONF_SSO_SESSION_ID, default=""): _password_selector(),
+                vol.Optional(CONF_USER_ID, default=""): _password_selector(),
                 vol.Optional(CONF_POP_PRIVATE_KEY, default=""): _multiline_text_selector(),
             }
         )
@@ -585,6 +593,8 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 new_data[CONF_REFRESH_TOKEN] = (
                     user_input[CONF_REFRESH_TOKEN] or ""
                 ).strip()
+            if user_input.get(CONF_SSO_SESSION_ID):
+                new_data[CONF_SSO_SESSION_ID] = user_input[CONF_SSO_SESSION_ID].strip()
             if not new_data.get(CONF_TOKEN) and not new_data.get(CONF_REFRESH_TOKEN):
                 errors["base"] = "missing_token"
             else:
@@ -599,6 +609,13 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 {
                     vol.Optional(CONF_REFRESH_TOKEN, default=""): _password_selector(),
                     vol.Optional(CONF_TOKEN, default=""): _password_selector(),
+                }
+            )
+        elif auth_mode == AUTH_TLIFE_POP:
+            schema = vol.Schema(
+                {
+                    vol.Required(CONF_TOKEN, default=""): _password_selector(),
+                    vol.Optional(CONF_SSO_SESSION_ID, default=""): _password_selector(),
                 }
             )
         else:
