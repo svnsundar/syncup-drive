@@ -10,8 +10,12 @@ import pytest
 from custom_components.syncup_drive.auth import AuthConfig, SyncUpDriveAuthManager
 from custom_components.syncup_drive.const import AUTH_TLIFE_POP
 from custom_components.syncup_drive.tlife_auth import (
+    RAS_POP_EHTS,
+    build_dat_pop,
     build_sso_refresh_body,
     decode_jwt_exp,
+    extract_id_token,
+    extract_sso_session,
     token_seconds_remaining,
 )
 
@@ -77,3 +81,195 @@ def test_pop_manager_headers_raw_token_and_subscription_key():
     assert headers["authorization"] == cfg.token  # no "Bearer " prefix
     assert headers["x-auth-originator"] == cfg.token
     assert headers["x-subscription-key"] == "subkey"
+
+
+def test_extract_id_token_reads_direct_not_access_token():
+    payload = {
+        "access_token": _jwt(1000),  # wrong field (no cnf) — must NOT be returned
+        "sso_session_id": "rolled-sso",
+        "id_tokens": [{"id_token.direct": "THE-ID-TOKEN"}],
+    }
+    assert extract_id_token(payload) == "THE-ID-TOKEN"
+    assert extract_sso_session(payload) == "rolled-sso"
+    assert extract_id_token({}) is None
+    assert extract_id_token({"id_tokens": []}) is None
+    assert extract_sso_session({}) is None
+
+
+def test_build_dat_pop_formula_and_header():
+    jwt = pytest.importorskip("jwt")
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from custom_components.syncup_drive.pop import compute_edts
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # Provide a value for every signed field except the synthetic trailing "body".
+    headers = {f: f"v-{f}" for f in RAS_POP_EHTS if f != "body"}
+    body = '{"a":1}'
+    token = build_dat_pop(key, headers, body, now=1000)
+
+    header = jwt.get_unverified_header(token)
+    assert header == {"typ": "JWT", "alg": "RS256"}  # NB: no "hash" field (unlike API PoP)
+
+    claims = jwt.decode(token, options={"verify_signature": False})
+    assert claims["ehts"] == ";".join(RAS_POP_EHTS)
+    assert claims["exp"] - claims["iat"] == 3600
+    expected = compute_edts(list(RAS_POP_EHTS), {**headers, "body": body})
+    assert claims["edts"] == expected
+
+    # Signature verifies against the RSA public key.
+    pub = key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    jwt.decode(token, pub, algorithms=["RS256"], options={"verify_exp": False})
+
+
+async def test_async_mint_id_token_posts_datpop_and_extracts(
+    fake_session_cls, fake_response_cls
+):
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from custom_components.syncup_drive.tlife_auth import async_mint_id_token
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    dat = _jwt(2000000000)
+    id_token = _jwt(1700003600)
+    session = fake_session_cls(
+        [
+            fake_response_cls(
+                status=200,
+                json_data={
+                    "id_tokens": [{"id_token.direct": id_token}],
+                    "sso_session_id": "rolled-sso",
+                    "access_token": _jwt(1700003600),
+                },
+            )
+        ]
+    )
+
+    result = await async_mint_id_token(
+        session,
+        "https://brass.example",
+        dat=dat,
+        device_id_b64="dev-id",
+        user_id="U-123",
+        sso_session_id="seed-sso",
+        rsa_private_key=key,
+    )
+
+    assert result.id_token == id_token
+    assert result.sso_session_id == "rolled-sso"  # rolled value, not the seed
+
+    method, url, kwargs = session.calls[0]
+    assert method == "POST" and url.endswith("/ras/v3/token")
+    # Body is sent as raw data (so the signed DatPop body matches the wire), not json=.
+    assert "data" in kwargs and "json" not in kwargs
+    hdrs = kwargs["headers"]
+    assert hdrs["authorization"] == dat
+    assert hdrs["x-auth-originator"] == dat
+    assert hdrs["token-type-loa"] == "loa0"
+    assert hdrs["x-authorization"]  # DatPop present
+
+
+async def test_tlife_pop_headless_self_refresh_end_to_end():
+    """auth.py mints its own DAT + id_token from stored keys + an sso seed.
+
+    Drives the full ``_async_refresh_tlife_pop`` path against a combined fake brass
+    server that performs the real DH + AES decrypt for initRegistration/token and
+    returns an id_tokens bundle for ras/v3/token — no network, no secrets.
+    """
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives.asymmetric import dh
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.padding import PKCS7
+
+    from custom_components.syncup_drive import tlife_dat as T
+
+    km = T.DeviceKeyMaterial.generate()
+    rsa_pem, dh_pem = km.to_pems()
+    id_token = _jwt(1700003600)
+
+    def _seg(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    class _Resp:
+        def __init__(self, status, data):
+            self.status = status
+            self._data = data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def json(self, content_type=None):
+            return self._data
+
+    def _group():
+        return dh.DHParameterNumbers(T.MODP_GROUP14_P, T.MODP_GROUP14_G)
+
+    class _CombinedBrass:
+        def __init__(self):
+            self._priv = {}
+
+        def post(self, url, **kw):
+            body = kw.get("json")
+            if url.endswith("/dat/v2/initRegistration"):
+                priv = _group().parameters().generate_private_key()
+                self._priv[body["trans_id"]] = priv
+                y = priv.public_key().public_numbers().y
+                return _Resp(200, {"DAT_PK": T.node_js_encode_dh_public(y)})
+            if url.endswith("/dat/v2/token"):
+                priv = self._priv[body["trans_id"]]
+                client_y = T.node_js_decode_dh_public(body["Device_PK"])
+                client_pub = dh.DHPublicNumbers(client_y, _group()).public_key()
+                secret = priv.exchange(client_pub)
+                if len(secret) < 48:
+                    secret = secret.rjust(256, b"\x00")
+                ct = base64.b64decode(body["Device_Attributes"])
+                dec = Cipher(algorithms.AES(secret[0:32]), modes.CBC(secret[32:48])).decryptor()
+                unp = PKCS7(128).unpadder()
+                pt = unp.update(dec.update(ct) + dec.finalize()) + unp.finalize()
+                pop = json.loads(pt)["Pop_Signing_Key"]
+                claims = {"aud": "TWorldDAT", "token_type": "dat", "cnf": pop,
+                          "exp": 2000000000, "iat": 1}
+                dat = f"{_seg({'alg': 'RS256'})}.{_seg(claims)}.s"
+                return _Resp(200, {"Device_Details": dat, "status": 200})
+            if url.endswith("/ras/v3/token"):
+                assert kw.get("data") is not None and kw.get("json") is None
+                assert kw["headers"]["authorization"].count(".") == 2  # the DAT
+                assert kw["headers"]["x-authorization"]  # DatPop
+                return _Resp(200, {
+                    "id_tokens": [{"id_token.direct": id_token}],
+                    "sso_session_id": "rolled",
+                })
+            raise AssertionError(url)
+
+    cfg = AuthConfig(
+        mode=AUTH_TLIFE_POP,
+        pop_private_key_pem=rsa_pem,
+        dh_private_key_pem=dh_pem,
+        sso_session_id="seed-sso",
+        user_id="U-1",
+        dat_base_url="https://brass.example",
+    )
+    persisted = {}
+
+    async def _persist(fields):
+        persisted.update(fields)
+
+    mgr = SyncUpDriveAuthManager(cfg, on_auth_persist=_persist)
+    assert mgr._can_self_refresh is True
+
+    token = await mgr.async_get_access_token(_CombinedBrass())
+    assert token == id_token
+    assert cfg.token == id_token
+    assert cfg.dat and cfg.dat_device_id  # DAT self-provisioned + device id recorded
+    assert cfg.sso_session_id == "rolled"  # rolled sso stored
+    assert persisted["token"] == id_token
+    assert persisted["sso_session_id"] == "rolled"
+    assert "dat" in persisted

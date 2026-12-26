@@ -1,22 +1,30 @@
-"""T-Life token-lifetime helpers and sso_session re-auth (``ras/v3/token``).
+"""T-Life token-lifetime helpers and the headless id_token mint (``ras/v3/token``).
 
-Reverse-engineered from a T-Life 12.6.1 capture; see ``docs/TLIFE_RECON_FINDINGS.md``.
+Reverse-engineered from a T-Life 12.6.1 capture and an unpacked ``com.tmobile.asdk``;
+see ``docs/TLIFE_SELFPROVISION_HANDOFF.md`` / ``docs/TLIFE_RECON_FINDINGS.md``.
 
-Background: the SyncUP API bearer is an ~8-day token (``aud=TWorldDAT``,
-sender-constrained via ``cnf`` to the device key) minted through the DAT flow. The
-``dat/v2/token`` step signs an AES-encrypted ``Device_Attributes`` blob that is NOT
-reproduced here, so this module does not self-provision that API token.
+Token model (decoded from the capture):
 
-What it provides:
+* **DAT** — ``aud=TWorldDAT``, ``token_type=dat``, 8-day, ``cnf``-bound to the device
+  RSA key. Minted (phone-free) by :mod:`.tlife_dat`. Used as ``authorization`` /
+  ``x-auth-originator`` on the ``ras/v3/token`` call.
+* **id_token** — ``id_tokens[0]["id_token.direct"]`` from ``ras/v3/token``:
+  ``aud=TWorld``, ``token_type=id_token``, 1-hour, ``cnf``-bound. **This is what the
+  SyncUP API uses in its ``authorization`` header.**
+* ``access_token`` (``aud=TWorld``, 1 h, **no cnf**) — brass profile calls only; it is
+  *not* the API credential. An earlier version of this module mistakenly read it.
 
-* **Expiry parsing** — so the integration can detect an expired/near-expired token
-  and raise so Home Assistant prompts the user to re-supply one (reauth), rather
-  than silently failing to poll.
-* **A faithful ``sso_session`` re-auth call.** Important caveat: in the capture that
-  call returns a short-lived (~1h) ``aud=TWorld`` TMO-ID token *without* a ``cnf``
-  claim — i.e. **not** the ``aud=TWorldDAT`` API bearer. It is exposed here for
-  completeness / future work and is deliberately **not** wired in as the API token,
-  because feeding the API a wrong-audience token would break polling.
+This module provides:
+
+* **Expiry parsing** (``decode_jwt_exp`` / ``token_seconds_remaining``).
+* **``extract_id_token`` / ``extract_sso_session``** — pull the right fields out of a
+  ``ras/v3/token`` response.
+* **``async_mint_id_token``** — the full headless id_token refresh: build the
+  ``sso_session`` body, sign the brass **DatPop** (``x-authorization``), present the
+  DAT, POST ``ras/v3/token``, and return the 1-hour id_token + the rolled
+  ``sso_session_id``. The ``sso_session_id`` + ``user_id`` are supplied once by the
+  user (from a completed T-Mobile ID login — never scripted here); everything after
+  that is headless.
 """
 
 from __future__ import annotations
@@ -25,12 +33,56 @@ import base64
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 RAS_TOKEN_PATH = "ras/v3/token"
 DEFAULT_SCOPE = (
     "TMO_ID_profile extended_lines consent associated_lines openid role ban_roles"
 )
+
+# The brass "DatPop" x-authorization ehts for ras/v3/token (and dat profile calls),
+# verbatim from the capture. Note this differs from the SyncUP API PoP: there is no
+# ``hash`` header field and no synthetic ``http-method``/``uri`` — the signed set is
+# the app-shell headers + the DAT in authorization/x-auth-originator + token-type-loa
+# + the request body. ``edts`` = base64url(sha256(concat of each value, in order)).
+RAS_POP_EHTS: tuple[str, ...] = (
+    "accept-language",
+    "asdkReqId",
+    "channel-id",
+    "trans-id",
+    "content-type",
+    "accept",
+    "x-device-id",
+    "activity-id",
+    "interaction-id",
+    "timestamp",
+    "bundle-id",
+    "app-mode",
+    "app-main-cycle-id",
+    "app-child-cycle-id",
+    "asdkEnv",
+    "device-oem",
+    "device-model",
+    "device-os",
+    "device-os-version",
+    "device-language",
+    "app-version",
+    "app-build",
+    "user-agent",
+    "device-network",
+    "asdk-version",
+    "device-push-permission",
+    "device-bio-permission",
+    "device-camera-permission",
+    "device-location-permission",
+    "authorization",
+    "x-auth-originator",
+    "token-type-loa",
+    "body",
+)
+RAS_POP_TTL_SECONDS = 3600
+TOKEN_TYPE_LOA = "loa0"
 
 
 def _b64url_json(segment: str) -> dict[str, Any]:
@@ -63,6 +115,33 @@ def token_seconds_remaining(token: str | None, *, now: float | None = None) -> f
     return exp - (now if now is not None else time.time())
 
 
+def extract_id_token(payload: Any) -> str | None:
+    """Return ``id_tokens[0]["id_token.direct"]`` from a ``ras/v3/token`` response.
+
+    This is the 1-hour, ``cnf``-bound token the SyncUP API expects in
+    ``authorization`` — **not** the top-level ``access_token`` (which lacks ``cnf``).
+    """
+    if not isinstance(payload, dict):
+        return None
+    tokens = payload.get("id_tokens")
+    if isinstance(tokens, list):
+        for item in tokens:
+            if isinstance(item, dict):
+                value = item.get("id_token.direct") or item.get("id_token")
+                if isinstance(value, str) and value:
+                    return value
+    return None
+
+
+def extract_sso_session(payload: Any) -> str | None:
+    """Return the (rolled) ``sso_session_id`` from a ``ras/v3/token`` response."""
+    if isinstance(payload, dict):
+        value = payload.get("sso_session_id")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def build_sso_refresh_body(
     sso_session_id: str,
     user_id: str,
@@ -72,7 +151,7 @@ def build_sso_refresh_body(
     device: dict[str, Any] | None = None,
     trans_id: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble the ``ras/v3/token`` body for an sso_session token exchange."""
+    """Assemble the ``ras/v3/token`` body for an sso_session id_token exchange."""
     return {
         "client_id": client_id,
         "sso_session_id": sso_session_id,
@@ -97,6 +176,131 @@ def build_sso_refresh_body(
     }
 
 
+def build_dat_pop(
+    rsa_private_key: Any,
+    headers: dict[str, str],
+    body: str,
+    *,
+    ehts_fields: tuple[str, ...] | list[str] = RAS_POP_EHTS,
+    ttl: int = RAS_POP_TTL_SECONDS,
+    now: int | None = None,
+) -> str:
+    """Sign a brass **DatPop** ``x-authorization`` JWT (RS256, no ``hash`` header).
+
+    ``headers`` must contain a value for every ``ehts`` field except ``body`` (which
+    is passed separately and must be the exact request body string that will be
+    POSTed). ``edts`` is computed with the shared :func:`.pop.compute_edts`.
+    """
+    import jwt as _pyjwt
+
+    from .pop import compute_edts
+
+    fields = list(ehts_fields)
+    values: dict[str, str] = dict(headers)
+    values["body"] = body
+    issued = int(now if now is not None else time.time())
+    claims = {
+        "iat": issued,
+        "exp": issued + int(ttl),
+        "ehts": ";".join(fields),
+        "edts": compute_edts(fields, values),
+    }
+    return _pyjwt.encode(claims, rsa_private_key, algorithm="RS256", headers={"typ": "JWT"})
+
+
+def _ras_headers(device_id_b64: str, dat: str, *, trans_id: str) -> dict[str, str]:
+    """App-shell headers for ``ras/v3/token`` incl. the DAT and ``token-type-loa``."""
+    from .tlife_dat import dat_headers
+
+    headers = dat_headers(device_id_b64, trans_id=trans_id)
+    headers["authorization"] = dat
+    headers["x-auth-originator"] = dat
+    headers["token-type-loa"] = TOKEN_TYPE_LOA
+    return headers
+
+
+@dataclass
+class IdTokenResult:
+    """Outcome of a headless id_token mint."""
+
+    id_token: str
+    sso_session_id: str
+    expires_at: float | None
+
+
+async def async_mint_id_token(
+    session: Any,
+    dat_base_url: str,
+    *,
+    dat: str,
+    device_id_b64: str,
+    user_id: str,
+    sso_session_id: str,
+    rsa_private_key: Any,
+    device_meta: dict[str, Any] | None = None,
+    scope: str = DEFAULT_SCOPE,
+    client_id: str = "TWorld",
+    timeout: float = 15.0,
+) -> IdTokenResult:
+    """Mint a fresh 1-hour id_token from an ``sso_session_id`` (headless refresh).
+
+    Presents ``dat`` as ``authorization``/``x-auth-originator``, signs the DatPop
+    over the exact body + headers, POSTs ``ras/v3/token`` and returns the
+    ``id_tokens[0]["id_token.direct"]`` token plus the rolled ``sso_session_id``.
+    """
+    import aiohttp
+
+    from .tlife_dat import DEFAULT_DEVICE_META
+
+    trans_id = str(uuid.uuid4())
+    device = dict(DEFAULT_DEVICE_META)
+    if device_meta:
+        device.update(device_meta)
+    device["deviceId"] = device_id_b64
+
+    body_obj = build_sso_refresh_body(
+        sso_session_id,
+        user_id,
+        client_id=client_id,
+        scope=scope,
+        device=device,
+        trans_id=trans_id,
+    )
+    # Serialise once and send as raw data so the signed ``body`` matches the wire.
+    body_str = json.dumps(body_obj, separators=(",", ":"))
+
+    headers = _ras_headers(device_id_b64, dat, trans_id=trans_id)
+    headers["x-authorization"] = build_dat_pop(rsa_private_key, headers, body_str)
+
+    url = dat_base_url.rstrip("/") + "/" + RAS_TOKEN_PATH
+    try:
+        async with session.post(
+            url,
+            data=body_str,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as response:
+            status = response.status
+            payload = await response.json(content_type=None)
+    except TimeoutError as err:
+        raise RuntimeError("Timed out minting id_token via ras/v3/token") from err
+
+    id_token = extract_id_token(payload)
+    if status != 200 or not id_token:
+        detail = ""
+        if isinstance(payload, dict):
+            detail = str(payload.get("error_description") or payload.get("error") or "")
+        raise RuntimeError(
+            f"ras/v3/token id_token mint failed (HTTP {status})"
+            + (f": {detail}" if detail else "")
+        )
+    return IdTokenResult(
+        id_token=id_token,
+        sso_session_id=extract_sso_session(payload) or sso_session_id,
+        expires_at=decode_jwt_exp(id_token),
+    )
+
+
 async def refresh_via_sso(
     session: Any,
     dat_base_url: str,
@@ -105,11 +309,12 @@ async def refresh_via_sso(
     *,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Call ``ras/v3/token`` with an sso_session body and return the JSON response.
+    """Call ``ras/v3/token`` with a prepared body/headers and return the raw JSON.
 
-    ``headers`` must already carry a valid ``authorization`` + PoP (``x-authorization``)
-    for the request, as the endpoint is itself authenticated. See the module caveat:
-    the returned ``access_token`` is a TMO-ID token, not the SyncUP API bearer.
+    Low-level escape hatch; prefer :func:`async_mint_id_token`, which builds the
+    DatPop and extracts ``id_tokens[0]["id_token.direct"]`` (the API credential).
+    ``headers`` must already carry the DAT (``authorization``/``x-auth-originator``)
+    and a valid ``x-authorization`` DatPop.
     """
     try:
         import aiohttp

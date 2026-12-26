@@ -31,7 +31,10 @@ from .const import (
     CONF_BASE_URL,
     CONF_CLIENT_ID,
     CONF_CLIENT_SECRET,
+    CONF_DAT,
+    CONF_DAT_DEVICE_ID,
     CONF_DEMO_SIMULATE,
+    CONF_DH_PRIVATE_KEY,
     CONF_ENDPOINT_PROFILE,
     CONF_ENDPOINT_PROFILE_PATH,
     CONF_HEADERS,
@@ -42,10 +45,12 @@ from .const import (
     CONF_REFRESH_TOKEN,
     CONF_REQUEST_TIMEOUT,
     CONF_SCAN_INTERVAL,
+    CONF_SSO_SESSION_ID,
     CONF_SUBSCRIPTION_KEY,
     CONF_TOKEN,
     CONF_TOKEN_SCOPE,
     CONF_TOKEN_URL,
+    CONF_USER_ID,
     CONF_VEHICLES_ENDPOINT,
     CONF_VERIFY_SSL,
     CONF_WEBHOOK_ID,
@@ -65,6 +70,7 @@ from .const import (
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
     TLIFE_BASE_URL,
+    TLIFE_DAT_BASE_URL,
     TLIFE_EP_DASHBOARD,
     WEBHOOK_SECRET_HEADER,
     WEBHOOK_SECRET_QUERY,
@@ -401,10 +407,23 @@ async def async_setup_entry(
             subscription_key=(
                 str(_get_setting(entry, CONF_SUBSCRIPTION_KEY, "") or "").strip() or None
             ),
+            dat=str(_get_setting(entry, CONF_DAT, "") or "").strip() or None,
+            dh_private_key_pem=(
+                str(_get_setting(entry, CONF_DH_PRIVATE_KEY, "") or "").strip() or None
+            ),
+            sso_session_id=(
+                str(_get_setting(entry, CONF_SSO_SESSION_ID, "") or "").strip() or None
+            ),
+            user_id=str(_get_setting(entry, CONF_USER_ID, "") or "").strip() or None,
+            dat_device_id=(
+                str(_get_setting(entry, CONF_DAT_DEVICE_ID, "") or "").strip() or None
+            ),
+            dat_base_url=TLIFE_DAT_BASE_URL,
         )
         auth_manager = SyncUpDriveAuthManager(
             auth_config,
             on_token_update=coordinator.async_persist_tokens,
+            on_auth_persist=coordinator.async_persist_auth,
             timeout=timeout,
             verify_ssl=verify_ssl,
         )
