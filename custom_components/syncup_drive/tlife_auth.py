@@ -84,6 +84,49 @@ RAS_POP_EHTS: tuple[str, ...] = (
 RAS_POP_TTL_SECONDS = 3600
 TOKEN_TYPE_LOA = "loa0"
 
+# The ras/v3/token ``device`` object uses a DIFFERENT (snake_case) schema than the
+# DAT endpoints' camelCase block — verbatim from the capture. Sending the camelCase
+# DAT block here means the server can't read ``device_id``/``x_device_id`` and the
+# login is refused with HTTP 401 "Unauthorized client". Values are forge-able.
+RAS_DEVICE_META: dict[str, Any] = {
+    "type": "Mobile",
+    "os": "Android",
+    "os_version": "17",
+    "make": "Google",
+    "manufacturer": "Google",
+    "model": "Pixel 7",
+    "device_model": "Pixel 7",
+    "device_name": "panther",
+    "device_oem": "Google",
+    "device_os": "Android",
+    "device_os_version": "37",
+    "network": "Wifi",
+    "lang": "en",
+    "language": "en",
+    "device_language": "en",
+    "app_pkg_id": "com.tmobile.tuesdays",
+    "app_version": "12.6.1",
+    "app_build": "12.6.1",
+    "sdk_name": "asdk",
+    "sdk_version": "11.21.5",
+    "asdk_version": "11.21.5",
+    "device_permission_bio": "false",
+    "device_permission_location": "no",
+    "device_permission_push": "no",
+    "fcmId": "",
+    "fcm_token": "",
+}
+
+
+def _ras_device(device_id_b64: str, device_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the snake_case ``device`` object the ras/v3/token endpoint expects."""
+    device = dict(RAS_DEVICE_META)
+    if device_meta:
+        device.update(device_meta)
+    device["device_id"] = device_id_b64
+    device["x_device_id"] = device_id_b64
+    return device
+
 
 def _b64url_json(segment: str) -> dict[str, Any]:
     segment += "=" * (-len(segment) % 4)
@@ -250,13 +293,8 @@ async def async_mint_id_token(
     """
     import aiohttp
 
-    from .tlife_dat import DEFAULT_DEVICE_META
-
     trans_id = str(uuid.uuid4())
-    device = dict(DEFAULT_DEVICE_META)
-    if device_meta:
-        device.update(device_meta)
-    device["deviceId"] = device_id_b64
+    device = _ras_device(device_id_b64, device_meta)
 
     body_obj = build_sso_refresh_body(
         sso_session_id,
@@ -328,7 +366,7 @@ def build_password_login_body(
         "keep_me_logged_in": False,
         "isDeviceBioEnrolled": "false",
         "isDeviceBioCapable": "false",
-        "web_session": True,
+        "web_session": False,
         "device": device or {},
         "response_selection": "id_token.direct",
         "scope": scope,
@@ -409,13 +447,8 @@ async def async_ras_login(
     """
     import aiohttp
 
-    from .tlife_dat import DEFAULT_DEVICE_META
-
     trans_id = str(uuid.uuid4())
-    device = dict(DEFAULT_DEVICE_META)
-    if device_meta:
-        device.update(device_meta)
-    device["deviceId"] = device_id_b64
+    device = _ras_device(device_id_b64, device_meta)
 
     body_obj = build_password_login_body(
         username, password, client_id=client_id, scope=scope,
