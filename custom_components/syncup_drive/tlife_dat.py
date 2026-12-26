@@ -41,6 +41,7 @@ import json
 import os
 import time
 import uuid
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,6 +56,20 @@ except ImportError:  # pragma: no cover
     rsa = None  # type: ignore[assignment]
     Cipher = algorithms = modes = None  # type: ignore[assignment]
     PKCS7 = None  # type: ignore[assignment]
+
+# The SyncUP protocol mandates classic finite-field Diffie-Hellman (MODP group 14),
+# so ``cryptography``'s FFDH-deprecation notice is expected and unactionable here.
+# Silence just that one message so it does not spam the Home Assistant log.
+try:  # pragma: no cover
+    from cryptography.utils import CryptographyDeprecationWarning
+
+    warnings.filterwarnings(
+        "ignore",
+        message="Diffie-Hellman over finite fields",
+        category=CryptographyDeprecationWarning,
+    )
+except Exception:  # pragma: no cover - never let a warning filter break import
+    pass
 
 try:  # aiohttp only needed for the live coroutine
     import aiohttp
