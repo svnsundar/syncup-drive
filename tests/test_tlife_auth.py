@@ -98,12 +98,12 @@ def test_extract_id_token_reads_direct_not_access_token():
 
 
 def test_build_dat_pop_formula_and_header():
+    import hashlib
+
     jwt = pytest.importorskip("jwt")
     pytest.importorskip("cryptography")
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
-
-    from custom_components.syncup_drive.pop import compute_edts
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     # Provide a value for every signed field except the synthetic trailing "body".
@@ -117,8 +117,13 @@ def test_build_dat_pop_formula_and_header():
     claims = jwt.decode(token, options={"verify_signature": False})
     assert claims["ehts"] == ";".join(RAS_POP_EHTS)
     assert claims["exp"] - claims["iat"] == 3600
-    expected = compute_edts(list(RAS_POP_EHTS), {**headers, "body": body})
+    # Brass DatPop edts is HEX(sha256(concat of values)), NOT base64url (which the
+    # SyncUP-API PoP uses). Sending base64url here yields HTTP 401 Unauthorized client.
+    values = {**headers, "body": body}
+    joined = "".join(values[f] for f in RAS_POP_EHTS)
+    expected = hashlib.sha256(joined.encode()).hexdigest()
     assert claims["edts"] == expected
+    assert len(claims["edts"]) == 64 and all(c in "0123456789abcdef" for c in claims["edts"])
 
     # Signature verifies against the RSA public key.
     pub = key.public_key().public_bytes(
