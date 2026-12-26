@@ -41,3 +41,13 @@ redacted_fixture.json
 syncup_capture*.jsonl
 captures/
 private/
+
+# App bundles & raw traffic exports (binaries / may contain tokens, VIN, GPS) — never commit
+*.apk
+*.xapk
+*.pcap
+*.pcapng
+tmobile.json
+tmobile.csv
+tmobile.txt
+rdx.json
