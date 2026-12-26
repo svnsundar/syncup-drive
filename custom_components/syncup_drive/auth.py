@@ -74,6 +74,16 @@ class SyncUpDriveAuthManager:
         self._verify_ssl = verify_ssl
         self._refresh_lock = asyncio.Lock()
         self._pop_signer: Any = None
+        # For T-Life PoP mode, derive expiry from the access token so the
+        # coordinator can trigger reauth before/when the ~8-day token lapses.
+        if (
+            self._config.mode == AUTH_TLIFE_POP
+            and self._config.expires_at is None
+            and self._config.token
+        ):
+            from .tlife_auth import decode_jwt_exp
+
+            self._config.expires_at = decode_jwt_exp(self._config.token)
 
     @property
     def mode(self) -> str:
@@ -173,10 +183,15 @@ class SyncUpDriveAuthManager:
             return self._config.token
 
         if self._config.mode == AUTH_TLIFE_POP:
-            if not self._config.token:
-                from .api import SyncUpDriveAuthError
+            from .api import SyncUpDriveAuthError
 
+            if not self._config.token:
                 raise SyncUpDriveAuthError("T-Life PoP auth requires an access token")
+            if self.is_expired:
+                raise SyncUpDriveAuthError(
+                    "T-Life access token has expired; re-authenticate to supply a fresh "
+                    "token (and sso_session) from a current session"
+                )
             return self._config.token
 
         from .api import SyncUpDriveAuthError

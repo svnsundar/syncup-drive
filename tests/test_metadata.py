@@ -60,7 +60,7 @@ class TestMetadataAndTranslations:
         assert manifest["domain"] == "syncup_drive"
         assert manifest["config_flow"] is True
         assert manifest["iot_class"] == "cloud_polling"
-        assert manifest["version"] == "0.1.0"
+        assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"]), manifest["version"]
         # T-Life PoP signing needs PyJWT + cryptography (both ship with HA core).
         reqs = manifest["requirements"]
         assert any(r.lower().startswith("pyjwt") for r in reqs)

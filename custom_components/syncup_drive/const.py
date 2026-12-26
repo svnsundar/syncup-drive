@@ -84,6 +84,8 @@ CONF_WEBHOOK_SECRET: Final = "webhook_secret"
 CONF_POP_PRIVATE_KEY: Final = "pop_private_key"
 CONF_SUBSCRIPTION_KEY: Final = "subscription_key"
 CONF_ORIGINATOR_TOKEN: Final = "originator_token"
+CONF_SSO_SESSION_ID: Final = "sso_session_id"
+CONF_USER_ID: Final = "user_id"
 
 CONF_DEMO_SIMULATE: Final = "demo_simulate"
 CONF_REDACT_COORDINATES: Final = "redact_coordinates"
@@ -124,6 +126,8 @@ TO_REDACT_CONFIG: Final[set[str]] = {
     CONF_POP_PRIVATE_KEY,
     CONF_SUBSCRIPTION_KEY,
     CONF_ORIGINATOR_TOKEN,
+    CONF_SSO_SESSION_ID,
+    CONF_USER_ID,
     "access_token",
     "authorization",
     "x-api-key",

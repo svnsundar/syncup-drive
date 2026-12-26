@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import math
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -39,7 +39,7 @@ def safe_int(value: Any) -> int | None:
         return None
     if not math.isfinite(float_val):
         return None
-    return int(round(float_val))
+    return round(float_val)
 
 
 def parse_iso_datetime(value: str | datetime | None) -> datetime | None:
