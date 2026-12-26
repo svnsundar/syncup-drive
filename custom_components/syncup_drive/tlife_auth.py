@@ -30,6 +30,7 @@ This module provides:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import time
 import uuid
@@ -219,6 +220,20 @@ def build_sso_refresh_body(
     }
 
 
+def datpop_edts(ehts_fields: tuple[str, ...] | list[str], values: dict[str, str]) -> str:
+    """Compute the brass ``DatPop`` ``edts``: **hex**(sha256(concat of values)).
+
+    Unlike the SyncUP-API PoP (which base64url-encodes the digest and advertises it
+    with a ``hash:"Base64"`` JWT header), the brass/``ras``/``dat`` DatPop encodes the
+    digest as lowercase hex and carries no ``hash`` header. Sending base64url here is
+    rejected server-side as HTTP 401 "Unauthorized client". Verified against the
+    captured working request.
+    """
+    lut = {k.lower(): v for k, v in values.items()}
+    joined = "".join(lut.get(f.lower(), "") for f in ehts_fields)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
 def build_dat_pop(
     rsa_private_key: Any,
     headers: dict[str, str],
@@ -232,11 +247,9 @@ def build_dat_pop(
 
     ``headers`` must contain a value for every ``ehts`` field except ``body`` (which
     is passed separately and must be the exact request body string that will be
-    POSTed). ``edts`` is computed with the shared :func:`.pop.compute_edts`.
+    POSTed). ``edts`` is hex-encoded (see :func:`datpop_edts`).
     """
     import jwt as _pyjwt
-
-    from .pop import compute_edts
 
     fields = list(ehts_fields)
     values: dict[str, str] = dict(headers)
@@ -246,7 +259,7 @@ def build_dat_pop(
         "iat": issued,
         "exp": issued + int(ttl),
         "ehts": ";".join(fields),
-        "edts": compute_edts(fields, values),
+        "edts": datpop_edts(fields, values),
     }
     return _pyjwt.encode(claims, rsa_private_key, algorithm="RS256", headers={"typ": "JWT"})
 
