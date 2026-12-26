@@ -53,6 +53,10 @@ DEFAULT_HOST_PATTERNS: tuple[str, ...] = (
     "tmus.net",
     "cloudconnect.io",
     "munic.io",
+    # T-Life SyncUP DRIVE push channel (Azure SignalR) + account/token hosts.
+    "signalr",
+    "service.signalr.net",
+    "brass.account.t-mobile.com",
 )
 
 SECRET_HEADER_NAMES: frozenset[str] = frozenset(
