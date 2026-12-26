@@ -1,12 +1,19 @@
-"""Config flow and options flow for the T-Mobile SyncUP DRIVE integration."""
+"""Self-guided config + options flow for the T-Mobile SyncUP DRIVE integration.
+
+Setup is a single, automatic flow: the user supplies their T-Mobile ID credentials,
+the integration generates its own device keys, self-provisions an 8-day DAT
+(``cnf``-bound to that key), logs in via ``ras/v3/token``, and — only when the server
+demands it — guides the user through MFA, then mints the 1-hour API id_token. After
+that, all renewals are headless. No base URL, endpoint profile, auth-mode choice, or
+manual token is ever requested.
+"""
 
 from __future__ import annotations
 
-import json
+import logging
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.components import webhook
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -20,94 +27,57 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
-    SelectSelector,
-    SelectSelectorConfig,
-    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
 
-from .api import (
-    SyncUpDriveApiClient,
-    SyncUpDriveAuthError,
-    SyncUpDriveConnectionError,
-    SyncUpDriveMappingError,
-    load_endpoint_profile_from_file,
-)
-from .auth import AuthConfig, SyncUpDriveAuthManager
 from .const import (
-    AUTH_BEARER,
-    AUTH_MODES,
-    AUTH_NONE,
-    AUTH_OAUTH2_REFRESH,
     AUTH_TLIFE_POP,
     CONF_AUTH_MODE,
     CONF_BASE_URL,
-    CONF_CLIENT_ID,
-    CONF_CLIENT_SECRET,
-    CONF_DEMO_SIMULATE,
+    CONF_DAT,
+    CONF_DAT_DEVICE_ID,
     CONF_DH_PRIVATE_KEY,
-    CONF_ENDPOINT_PROFILE,
-    CONF_ENDPOINT_PROFILE_PATH,
-    CONF_HEADERS,
-    CONF_HTTP_METHOD,
     CONF_MODE,
     CONF_NAME,
     CONF_ORIGINATOR_TOKEN,
     CONF_POP_PRIVATE_KEY,
     CONF_REDACT_COORDINATES,
-    CONF_REFRESH_TOKEN,
-    CONF_REQUEST_TIMEOUT,
     CONF_SCAN_INTERVAL,
     CONF_SSO_SESSION_ID,
-    CONF_SUBSCRIPTION_KEY,
     CONF_TOKEN,
-    CONF_TOKEN_SCOPE,
-    CONF_TOKEN_URL,
     CONF_USER_ID,
-    CONF_VEHICLES_ENDPOINT,
     CONF_VERIFY_SSL,
-    CONF_WEBHOOK_ID,
-    CONF_WEBHOOK_SECRET,
-    DEFAULT_DEMO_SIMULATE,
-    DEFAULT_ENDPOINT_PROFILE,
-    DEFAULT_HTTP_METHOD,
     DEFAULT_NAME,
     DEFAULT_REDACT_COORDINATES,
-    DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_SCAN_INTERVAL,
-    DEFAULT_VERIFY_SSL,
     DOMAIN,
-    HTTP_METHODS,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
-    MODE_DEMO,
     MODE_TLIFE_API,
-    MODE_WEBHOOK,
-    OPERATING_MODES,
+    TLIFE_BASE_URL,
+    TLIFE_DAT_BASE_URL,
 )
+from .tlife_auth import (
+    RasLoginError,
+    async_mint_id_token,
+    async_ras_login,
+)
+from .tlife_dat import DatProvisionError, DeviceKeyMaterial, self_provision_dat
+
+_LOGGER = logging.getLogger(__name__)
+
+# Form-only field keys (never persisted).
+CONF_USERNAME = "username"
+CONF_PASSWORD = "password"
 
 
-def _validate_json_object_str(raw: str | None) -> dict[str, Any]:
-    """Validate and parse an optional JSON object string."""
-    text = (raw or "").strip()
-    if not text:
-        return {}
-    parsed = json.loads(text)
-    if not isinstance(parsed, dict):
-        raise ValueError("Must be a JSON object")
-    return parsed
-
-
-def _is_valid_http_url(url: str | None) -> bool:
-    """Return True if url is a non-empty http(s) URL."""
-    cleaned = (url or "").strip()
-    return cleaned.startswith(("http://", "https://")) and len(cleaned) > 10
+def _password_selector() -> TextSelector:
+    return TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
 def _scan_interval_selector() -> NumberSelector:
-    """Build a reusable polling interval selector."""
     return NumberSelector(
         NumberSelectorConfig(
             min=MIN_SCAN_INTERVAL,
@@ -119,25 +89,16 @@ def _scan_interval_selector() -> NumberSelector:
     )
 
 
-def _multiline_text_selector() -> TextSelector:
-    """Build a multiline text selector for JSON inputs."""
-    return TextSelector(TextSelectorConfig(multiline=True))
-
-
-def _password_selector() -> TextSelector:
-    """Build a masked password text selector."""
-    return TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
-
-
 class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for T-Mobile SyncUP DRIVE."""
+    """Self-guided config flow: credentials -> auto-provision -> MFA if required."""
 
     VERSION = 1
 
     def __init__(self) -> None:
-        """Initialize multi-step config flow state."""
-        self._pending_data: dict[str, Any] = {}
+        """Initialize flow state carried across the login/MFA steps."""
         self._reauth_entry: ConfigEntry | None = None
+        # Material carried from the credential step into the MFA step.
+        self._pending: dict[str, Any] = {}
 
     @staticmethod
     @callback
@@ -145,512 +106,256 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
         """Return the options flow handler."""
         return SyncUpDriveOptionsFlow()
 
+    # --- step 1: credentials -----------------------------------------------------
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Step 1: Select operating mode."""
+        """Collect T-Mobile ID credentials and start automatic provisioning."""
+        errors: dict[str, str] = {}
+
         if user_input is not None:
-            mode = user_input[CONF_MODE]
-            self._pending_data = {CONF_MODE: mode}
-            if mode == MODE_DEMO:
-                return await self.async_step_demo()
-            if mode == MODE_WEBHOOK:
-                return await self.async_step_webhook()
-            return await self.async_step_tlife_api()
+            username = (user_input.get(CONF_USERNAME) or "").strip()
+            password = user_input.get(CONF_PASSWORD) or ""
+            scan_interval = int(
+                user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+            )
+            name = (user_input.get(CONF_NAME) or DEFAULT_NAME).strip()
+
+            if not username or not password:
+                errors["base"] = "missing_credentials"
+            else:
+                await self.async_set_unique_id(username.lower())
+                self._abort_if_unique_id_configured()
+                self._pending = {
+                    CONF_NAME: name,
+                    CONF_SCAN_INTERVAL: scan_interval,
+                    CONF_USERNAME: username,
+                }
+                return await self._async_login(username, password, errors)
 
         schema = vol.Schema(
             {
-                vol.Required(CONF_MODE, default=MODE_DEMO): SelectSelector(
-                    SelectSelectorConfig(
-                        options=OPERATING_MODES,
-                        mode=SelectSelectorMode.LIST,
-                        translation_key="operating_mode",
-                    )
-                )
-            }
-        )
-        return self.async_show_form(step_id="user", data_schema=schema)
-
-    async def async_step_demo(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Configure built-in demo vehicle mode."""
-        if user_input is not None:
-            title = (user_input.get(CONF_NAME) or f"{DEFAULT_NAME} (Demo)").strip()
-            data = {
-                CONF_MODE: MODE_DEMO,
-                CONF_NAME: title,
-                CONF_DEMO_SIMULATE: bool(
-                    user_input.get(CONF_DEMO_SIMULATE, DEFAULT_DEMO_SIMULATE)
-                ),
-                CONF_SCAN_INTERVAL: int(
-                    user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-                ),
-                CONF_REDACT_COORDINATES: bool(
-                    user_input.get(CONF_REDACT_COORDINATES, DEFAULT_REDACT_COORDINATES)
-                ),
-            }
-            return self.async_create_entry(title=title, data=data)
-
-        schema = vol.Schema(
-            {
-                vol.Optional(CONF_NAME, default=f"{DEFAULT_NAME} (Demo)"): TextSelector(),
-                vol.Optional(
-                    CONF_DEMO_SIMULATE, default=DEFAULT_DEMO_SIMULATE
-                ): BooleanSelector(),
+                vol.Required(CONF_USERNAME, default=""): TextSelector(),
+                vol.Required(CONF_PASSWORD, default=""): _password_selector(),
+                vol.Optional(CONF_NAME, default=DEFAULT_NAME): TextSelector(),
                 vol.Optional(
                     CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL
                 ): _scan_interval_selector(),
-                vol.Optional(
-                    CONF_REDACT_COORDINATES, default=DEFAULT_REDACT_COORDINATES
-                ): BooleanSelector(),
-            }
-        )
-        return self.async_show_form(step_id="demo", data_schema=schema)
-
-    async def async_step_webhook(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Configure push-only webhook mode."""
-        if user_input is not None:
-            title = (user_input.get(CONF_NAME) or f"{DEFAULT_NAME} (Webhook)").strip()
-            webhook_id = (user_input.get(CONF_WEBHOOK_ID) or "").strip()
-            if not webhook_id:
-                webhook_id = webhook.async_generate_id()
-            data = {
-                CONF_MODE: MODE_WEBHOOK,
-                CONF_NAME: title,
-                CONF_WEBHOOK_ID: webhook_id,
-                CONF_WEBHOOK_SECRET: (user_input.get(CONF_WEBHOOK_SECRET) or "").strip(),
-                CONF_REDACT_COORDINATES: bool(
-                    user_input.get(CONF_REDACT_COORDINATES, DEFAULT_REDACT_COORDINATES)
-                ),
-            }
-            await self.async_set_unique_id(f"webhook_{webhook_id}")
-            self._abort_if_unique_id_configured()
-            return self.async_create_entry(
-                title=title,
-                data=data,
-                description_placeholders={"webhook_id": webhook_id},
-            )
-
-        schema = vol.Schema(
-            {
-                vol.Optional(
-                    CONF_NAME, default=f"{DEFAULT_NAME} (Webhook)"
-                ): TextSelector(),
-                vol.Optional(CONF_WEBHOOK_ID, default=""): TextSelector(),
-                vol.Optional(CONF_WEBHOOK_SECRET, default=""): _password_selector(),
-                vol.Optional(
-                    CONF_REDACT_COORDINATES, default=DEFAULT_REDACT_COORDINATES
-                ): BooleanSelector(),
-            }
-        )
-        return self.async_show_form(step_id="webhook", data_schema=schema)
-
-    async def async_step_tlife_api(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Configure custom REST API endpoint and JSON-path profile."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            base_url = (user_input.get(CONF_BASE_URL) or "").strip()
-            headers_str = (user_input.get(CONF_HEADERS) or "").strip()
-            profile_str = (user_input.get(CONF_ENDPOINT_PROFILE) or "").strip()
-            profile_path = (user_input.get(CONF_ENDPOINT_PROFILE_PATH) or "").strip()
-
-            if not _is_valid_http_url(base_url):
-                errors[CONF_BASE_URL] = "invalid_url"
-
-            if headers_str:
-                try:
-                    _validate_json_object_str(headers_str)
-                except ValueError:
-                    errors[CONF_HEADERS] = "invalid_json"
-
-            resolved_profile: dict[str, Any] = dict(DEFAULT_ENDPOINT_PROFILE)
-            if profile_path:
-                try:
-                    resolved_profile = await self.hass.async_add_executor_job(
-                        load_endpoint_profile_from_file, profile_path
-                    )
-                except SyncUpDriveMappingError:
-                    errors[CONF_ENDPOINT_PROFILE_PATH] = "invalid_profile"
-            elif profile_str:
-                try:
-                    resolved_profile = _validate_json_object_str(profile_str)
-                except ValueError:
-                    errors[CONF_ENDPOINT_PROFILE] = "invalid_json"
-
-            if not errors:
-                title = (user_input.get(CONF_NAME) or f"{DEFAULT_NAME} (API)").strip()
-                self._pending_data.update(
-                    {
-                        CONF_MODE: MODE_TLIFE_API,
-                        CONF_NAME: title,
-                        CONF_BASE_URL: base_url,
-                        CONF_VEHICLES_ENDPOINT: (
-                            user_input.get(CONF_VEHICLES_ENDPOINT) or ""
-                        ).strip(),
-                        CONF_HTTP_METHOD: str(
-                            user_input.get(CONF_HTTP_METHOD, DEFAULT_HTTP_METHOD)
-                        ).upper(),
-                        CONF_AUTH_MODE: str(user_input.get(CONF_AUTH_MODE, AUTH_NONE)),
-                        CONF_SCAN_INTERVAL: int(
-                            user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-                        ),
-                        CONF_REQUEST_TIMEOUT: DEFAULT_REQUEST_TIMEOUT,
-                        CONF_VERIFY_SSL: bool(
-                            user_input.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL)
-                        ),
-                        CONF_HEADERS: headers_str,
-                        CONF_ENDPOINT_PROFILE_PATH: profile_path,
-                        CONF_ENDPOINT_PROFILE: (
-                            json.dumps(resolved_profile, indent=2)
-                            if not profile_path
-                            else profile_str
-                        ),
-                        CONF_REDACT_COORDINATES: bool(
-                            user_input.get(
-                                CONF_REDACT_COORDINATES, DEFAULT_REDACT_COORDINATES
-                            )
-                        ),
-                    }
-                )
-                if self._pending_data[CONF_AUTH_MODE] != AUTH_NONE:
-                    return await self.async_step_tlife_auth()
-                return await self._async_validate_and_create_tlife_entry()
-
-        schema = vol.Schema(
-            {
-                vol.Optional(CONF_NAME, default=f"{DEFAULT_NAME} (API)"): TextSelector(),
-                vol.Required(CONF_BASE_URL, default=""): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.URL)
-                ),
-                vol.Optional(CONF_VEHICLES_ENDPOINT, default=""): TextSelector(),
-                vol.Optional(
-                    CONF_HTTP_METHOD, default=DEFAULT_HTTP_METHOD
-                ): SelectSelector(
-                    SelectSelectorConfig(
-                        options=HTTP_METHODS, mode=SelectSelectorMode.DROPDOWN
-                    )
-                ),
-                vol.Optional(CONF_AUTH_MODE, default=AUTH_NONE): SelectSelector(
-                    SelectSelectorConfig(
-                        options=AUTH_MODES,
-                        mode=SelectSelectorMode.DROPDOWN,
-                        translation_key="auth_mode",
-                    )
-                ),
-                vol.Optional(CONF_ENDPOINT_PROFILE_PATH, default=""): TextSelector(),
-                vol.Optional(
-                    CONF_ENDPOINT_PROFILE,
-                    default=json.dumps(DEFAULT_ENDPOINT_PROFILE, indent=2),
-                ): _multiline_text_selector(),
-                vol.Optional(CONF_HEADERS, default=""): _multiline_text_selector(),
-                vol.Optional(
-                    CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL
-                ): _scan_interval_selector(),
-                vol.Optional(
-                    CONF_VERIFY_SSL, default=DEFAULT_VERIFY_SSL
-                ): BooleanSelector(),
-                vol.Optional(
-                    CONF_REDACT_COORDINATES, default=DEFAULT_REDACT_COORDINATES
-                ): BooleanSelector(),
             }
         )
         return self.async_show_form(
-            step_id="tlife_api", data_schema=schema, errors=errors
+            step_id="user", data_schema=schema, errors=errors
         )
 
-    async def async_step_tlife_auth(
-        self, user_input: dict[str, Any] | None = None
+    # --- shared: provision + password login --------------------------------------
+
+    async def _async_login(
+        self, username: str, password: str, errors: dict[str, str]
     ) -> ConfigFlowResult:
-        """Collect bearer or OAuth2 refresh credentials and validate connectivity."""
-        auth_mode = self._pending_data.get(CONF_AUTH_MODE, AUTH_BEARER)
-        errors: dict[str, str] = {}
+        """Generate keys, self-provision the DAT, and do the password login."""
+        session = async_get_clientsession(self.hass)
 
-        if auth_mode == AUTH_TLIFE_POP:
-            return await self._async_step_tlife_pop(user_input)
-
-        if user_input is not None:
-            token = (user_input.get(CONF_TOKEN) or "").strip()
-            refresh_token = (user_input.get(CONF_REFRESH_TOKEN) or "").strip()
-            token_url = (user_input.get(CONF_TOKEN_URL) or "").strip()
-
-            if auth_mode == AUTH_BEARER and not token:
-                errors[CONF_TOKEN] = "missing_token"
-            elif auth_mode == AUTH_OAUTH2_REFRESH:
-                if not _is_valid_http_url(token_url):
-                    errors[CONF_TOKEN_URL] = "invalid_url"
-                if not refresh_token:
-                    errors[CONF_REFRESH_TOKEN] = "missing_token"
-
-            if not errors:
-                self._pending_data.update(
-                    {
-                        CONF_TOKEN: token,
-                        CONF_REFRESH_TOKEN: refresh_token,
-                        CONF_TOKEN_URL: token_url,
-                        CONF_CLIENT_ID: (user_input.get(CONF_CLIENT_ID) or "").strip(),
-                        CONF_CLIENT_SECRET: (
-                            user_input.get(CONF_CLIENT_SECRET) or ""
-                        ).strip(),
-                        CONF_TOKEN_SCOPE: (
-                            user_input.get(CONF_TOKEN_SCOPE) or ""
-                        ).strip(),
-                    }
-                )
-                return await self._async_validate_and_create_tlife_entry()
-
-        if auth_mode == AUTH_OAUTH2_REFRESH:
-            schema = vol.Schema(
-                {
-                    vol.Required(CONF_TOKEN_URL, default=""): TextSelector(
-                        TextSelectorConfig(type=TextSelectorType.URL)
-                    ),
-                    vol.Required(CONF_REFRESH_TOKEN, default=""): _password_selector(),
-                    vol.Optional(CONF_TOKEN, default=""): _password_selector(),
-                    vol.Optional(CONF_CLIENT_ID, default=""): TextSelector(),
-                    vol.Optional(CONF_CLIENT_SECRET, default=""): _password_selector(),
-                    vol.Optional(CONF_TOKEN_SCOPE, default=""): TextSelector(),
-                }
-            )
-        else:
-            schema = vol.Schema(
-                {
-                    vol.Required(CONF_TOKEN, default=""): _password_selector(),
-                }
-            )
-
-        return self.async_show_form(
-            step_id="tlife_auth", data_schema=schema, errors=errors
-        )
-
-    async def _async_step_tlife_pop(
-        self, user_input: dict[str, Any] | None
-    ) -> ConfigFlowResult:
-        """Collect T-Life sender-constrained (PoP) auth material.
-
-        Two ways to authenticate:
-
-        * **Self-provision (phone-free, recommended):** supply ``sso_session_id`` +
-          ``user_id`` from a completed T-Mobile ID login. A fresh RSA PoP key and
-          MODP group-14 DH key are generated and stored; the coordinator's first
-          refresh self-provisions an 8-day DAT (``cnf``-bound to the RSA key) and
-          mints the 1-hour API id_token headlessly, renewing both forever after.
-        * **Manual token:** paste a current ``cnf``-bound id_token (and its device
-          key PEM). Useful for a one-off, but it cannot be refreshed without an
-          ``sso_session``.
-
-        No live call is made here; the coordinator's first refresh surfaces any auth
-        error. The subscription key and originator token are optional.
-        """
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            token = (user_input.get(CONF_TOKEN) or "").strip()
-            sso = (user_input.get(CONF_SSO_SESSION_ID) or "").strip()
-            user_id = (user_input.get(CONF_USER_ID) or "").strip()
-            pem = (user_input.get(CONF_POP_PRIVATE_KEY) or "").strip()
-
-            if not token and not (sso and user_id):
-                # Need either a ready token or the seed for self-provisioning.
-                errors["base"] = "need_token_or_sso"
-            if pem:
-                from .pop import PopSigningError, load_private_key
-
-                try:
-                    load_private_key(pem)
-                except PopSigningError:
-                    errors[CONF_POP_PRIVATE_KEY] = "invalid_key"
-
-            if not errors:
-                # Generate the device keypairs when self-provisioning (or whenever a
-                # PoP key was not supplied): RSA for PoP/cnf + DH for Device_PK.
-                from .tlife_dat import DeviceKeyMaterial
-
-                key_material = DeviceKeyMaterial.generate()
-                rsa_pem, dh_pem = key_material.to_pems()
-                if pem:
-                    # Caller supplied the PoP key explicitly; keep it, pair a DH key.
-                    rsa_pem = pem
-                self._pending_data.update(
-                    {
-                        CONF_TOKEN: token,
-                        CONF_ORIGINATOR_TOKEN: (
-                            user_input.get(CONF_ORIGINATOR_TOKEN) or ""
-                        ).strip(),
-                        CONF_SUBSCRIPTION_KEY: (
-                            user_input.get(CONF_SUBSCRIPTION_KEY) or ""
-                        ).strip(),
-                        CONF_SSO_SESSION_ID: sso,
-                        CONF_USER_ID: user_id,
-                        CONF_POP_PRIVATE_KEY: rsa_pem,
-                        CONF_DH_PRIVATE_KEY: dh_pem,
-                    }
-                )
-                return self.async_create_entry(
-                    title=self._pending_data.get(CONF_NAME, f"{DEFAULT_NAME} (API)"),
-                    data=dict(self._pending_data),
-                )
-
-        schema = vol.Schema(
-            {
-                vol.Optional(CONF_SSO_SESSION_ID, default=""): _password_selector(),
-                vol.Optional(CONF_USER_ID, default=""): _password_selector(),
-                vol.Optional(CONF_TOKEN, default=""): _password_selector(),
-                vol.Optional(CONF_ORIGINATOR_TOKEN, default=""): _password_selector(),
-                vol.Optional(CONF_SUBSCRIPTION_KEY, default=""): _password_selector(),
-                vol.Optional(CONF_POP_PRIVATE_KEY, default=""): _multiline_text_selector(),
-            }
-        )
-        return self.async_show_form(
-            step_id="tlife_auth", data_schema=schema, errors=errors
-        )
-
-    async def _async_validate_and_create_tlife_entry(self) -> ConfigFlowResult:
-        """Test API connectivity and create the config entry if valid."""
-        errors: dict[str, str] = {}
-        data = self._pending_data
-        verify_ssl = bool(data.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL))
-        headers = _validate_json_object_str(data.get(CONF_HEADERS))
-
-        profile_path = (data.get(CONF_ENDPOINT_PROFILE_PATH) or "").strip()
-        if profile_path:
-            try:
-                profile = await self.hass.async_add_executor_job(
-                    load_endpoint_profile_from_file, profile_path
-                )
-            except SyncUpDriveMappingError:
-                return self.async_show_form(
-                    step_id="tlife_api",
-                    errors={"base": "invalid_profile"},
-                )
-        else:
-            try:
-                profile = _validate_json_object_str(data.get(CONF_ENDPOINT_PROFILE))
-            except ValueError:
-                return self.async_show_form(
-                    step_id="tlife_api",
-                    errors={"base": "invalid_json"},
-                )
-
-        auth_manager = SyncUpDriveAuthManager(
-            AuthConfig(
-                mode=data.get(CONF_AUTH_MODE, AUTH_NONE),
-                token=data.get(CONF_TOKEN) or None,
-                refresh_token=data.get(CONF_REFRESH_TOKEN) or None,
-                client_id=data.get(CONF_CLIENT_ID) or None,
-                client_secret=data.get(CONF_CLIENT_SECRET) or None,
-                token_url=data.get(CONF_TOKEN_URL) or None,
-                scope=data.get(CONF_TOKEN_SCOPE) or None,
-            ),
-            timeout=DEFAULT_REQUEST_TIMEOUT,
-            verify_ssl=verify_ssl,
-        )
-        session = async_get_clientsession(self.hass, verify_ssl=verify_ssl)
-        client = SyncUpDriveApiClient(
-            session,
-            base_url=data[CONF_BASE_URL],
-            vehicles_endpoint=data.get(CONF_VEHICLES_ENDPOINT, ""),
-            auth_manager=auth_manager,
-            headers=headers,
-            endpoint_profile=profile or dict(DEFAULT_ENDPOINT_PROFILE),
-            http_method=data.get(CONF_HTTP_METHOD, DEFAULT_HTTP_METHOD),
-            timeout=DEFAULT_REQUEST_TIMEOUT,
-            verify_ssl=verify_ssl,
-        )
+        # Reuse stored device keys on reauth so the cnf binding stays stable.
+        key_material = self._load_or_generate_keys()
+        rsa_pem, dh_pem = key_material.to_pems()
 
         try:
-            await client.async_test_connection()
-        except SyncUpDriveAuthError:
-            errors["base"] = "invalid_auth"
-        except SyncUpDriveMappingError:
-            errors["base"] = "invalid_profile"
-        except SyncUpDriveConnectionError:
-            errors["base"] = "cannot_connect"
-
-        if errors:
-            step_id = (
-                "tlife_auth"
-                if data.get(CONF_AUTH_MODE, AUTH_NONE) != AUTH_NONE
-                else "tlife_api"
+            prov = await self_provision_dat(session, TLIFE_DAT_BASE_URL, key_material)
+            result = await async_ras_login(
+                session,
+                TLIFE_DAT_BASE_URL,
+                username=username,
+                password=password,
+                dat=prov.dat,
+                device_id_b64=prov.device_id_b64,
+                rsa_private_key=key_material.rsa_private,
             )
-            return self.async_show_form(step_id=step_id, errors=errors)
+        except RasLoginError as err:
+            _LOGGER.debug("T-Mobile ID login rejected: %s", err)
+            errors["base"] = "invalid_auth"
+            return self._reshow(errors)
+        except DatProvisionError as err:
+            _LOGGER.debug("DAT self-provisioning failed: %s", err)
+            errors["base"] = "cannot_connect"
+            return self._reshow(errors)
+        except (TimeoutError, OSError) as err:
+            _LOGGER.debug("Network error during login: %s", err)
+            errors["base"] = "cannot_connect"
+            return self._reshow(errors)
 
-        return self.async_create_entry(
-            title=data.get(CONF_NAME, f"{DEFAULT_NAME} (API)"),
-            data=dict(data),
+        # Carry what both the MFA step and finalize need.
+        self._pending.update(
+            {
+                CONF_POP_PRIVATE_KEY: rsa_pem,
+                CONF_DH_PRIVATE_KEY: dh_pem,
+                CONF_DAT: prov.dat,
+                CONF_DAT_DEVICE_ID: prov.device_id_b64,
+                CONF_USER_ID: result.user_id or username,
+                CONF_SSO_SESSION_ID: result.sso_session_id or "",
+            }
         )
 
-    async def async_step_reauth(
-        self, entry_data: dict[str, Any]
+        if result.id_token:
+            # Trusted device — no second factor required.
+            return self._async_finalize(result.id_token, result.sso_session_id or "")
+
+        if result.needs_mfa:
+            self._pending["verify_url"] = result.web_view_url or ""
+            return await self.async_step_mfa()
+
+        errors["base"] = "invalid_auth"
+        return self._reshow(errors)
+
+    def _reshow(self, errors: dict[str, str]) -> ConfigFlowResult:
+        """Re-show whichever entry step we are on (user or reauth) with errors."""
+        step = "reauth_confirm" if self._reauth_entry is not None else "user"
+        if step == "reauth_confirm":
+            schema = self._reauth_schema()
+        else:
+            schema = vol.Schema(
+                {
+                    vol.Required(CONF_USERNAME, default=""): TextSelector(),
+                    vol.Required(CONF_PASSWORD, default=""): _password_selector(),
+                    vol.Optional(CONF_NAME, default=DEFAULT_NAME): TextSelector(),
+                    vol.Optional(
+                        CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL
+                    ): _scan_interval_selector(),
+                }
+            )
+        return self.async_show_form(step_id=step, data_schema=schema, errors=errors)
+
+    # --- step 2: guided MFA ------------------------------------------------------
+
+    async def async_step_mfa(
+        self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle re-authentication when API credentials expire."""
+        """Wait for the user to complete MFA, then exchange the sso_session."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            session = async_get_clientsession(self.hass)
+            try:
+                minted = await async_mint_id_token(
+                    session,
+                    TLIFE_DAT_BASE_URL,
+                    dat=self._pending[CONF_DAT],
+                    device_id_b64=self._pending[CONF_DAT_DEVICE_ID],
+                    user_id=self._pending[CONF_USER_ID],
+                    sso_session_id=self._pending[CONF_SSO_SESSION_ID],
+                    rsa_private_key=DeviceKeyMaterial.from_pems(
+                        self._pending[CONF_POP_PRIVATE_KEY],
+                        self._pending[CONF_DH_PRIVATE_KEY],
+                    ).rsa_private,
+                )
+            except (RuntimeError, ValueError) as err:
+                _LOGGER.debug("Post-MFA id_token exchange failed: %s", err)
+                errors["base"] = "mfa_incomplete"
+            else:
+                return self._async_finalize(minted.id_token, minted.sso_session_id)
+
+        schema = vol.Schema({vol.Optional("confirm", default=True): BooleanSelector()})
+        return self.async_show_form(
+            step_id="mfa",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"verify_url": self._pending.get("verify_url", "")},
+        )
+
+    # --- finalize ----------------------------------------------------------------
+
+    def _async_finalize(self, id_token: str, sso_session_id: str) -> ConfigFlowResult:
+        """Build the entry data and create (or update, on reauth) the config entry."""
+        data = {
+            CONF_MODE: MODE_TLIFE_API,
+            CONF_NAME: self._pending.get(CONF_NAME, DEFAULT_NAME),
+            CONF_AUTH_MODE: AUTH_TLIFE_POP,
+            CONF_BASE_URL: TLIFE_BASE_URL,
+            CONF_VERIFY_SSL: True,
+            CONF_REDACT_COORDINATES: DEFAULT_REDACT_COORDINATES,
+            CONF_SCAN_INTERVAL: self._pending.get(
+                CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
+            ),
+            CONF_USER_ID: self._pending[CONF_USER_ID],
+            CONF_SSO_SESSION_ID: sso_session_id,
+            CONF_TOKEN: id_token,
+            CONF_ORIGINATOR_TOKEN: id_token,
+            CONF_POP_PRIVATE_KEY: self._pending[CONF_POP_PRIVATE_KEY],
+            CONF_DH_PRIVATE_KEY: self._pending[CONF_DH_PRIVATE_KEY],
+            CONF_DAT: self._pending[CONF_DAT],
+            CONF_DAT_DEVICE_ID: self._pending[CONF_DAT_DEVICE_ID],
+        }
+
+        if self._reauth_entry is not None:
+            return self.async_update_reload_and_abort(
+                self._reauth_entry, data=data, reason="reauth_successful"
+            )
+
+        return self.async_create_entry(title=data[CONF_NAME], data=data)
+
+    def _load_or_generate_keys(self) -> DeviceKeyMaterial:
+        """Reuse the entry's stored device keys on reauth, else generate fresh ones."""
+        if self._reauth_entry is not None:
+            rsa_pem = self._reauth_entry.data.get(CONF_POP_PRIVATE_KEY)
+            dh_pem = self._reauth_entry.data.get(CONF_DH_PRIVATE_KEY)
+            if rsa_pem and dh_pem:
+                try:
+                    return DeviceKeyMaterial.from_pems(rsa_pem, dh_pem)
+                except DatProvisionError:
+                    pass
+        return DeviceKeyMaterial.generate()
+
+    # --- reauth ------------------------------------------------------------------
+
+    async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
+        """Begin re-authentication (the sso_session expired and can't be refreshed)."""
         self._reauth_entry = self.hass.config_entries.async_get_entry(
             self.context["entry_id"]
         )
         return await self.async_step_reauth_confirm()
 
+    def _reauth_schema(self) -> vol.Schema:
+        default_user = ""
+        if self._reauth_entry is not None:
+            default_user = str(self._reauth_entry.data.get(CONF_USERNAME, ""))
+        return vol.Schema(
+            {
+                vol.Required(CONF_USERNAME, default=default_user): TextSelector(),
+                vol.Required(CONF_PASSWORD, default=""): _password_selector(),
+            }
+        )
+
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Prompt user for updated API credentials."""
+        """Re-run the guided login for an existing entry."""
         assert self._reauth_entry is not None
-        auth_mode = self._reauth_entry.data.get(CONF_AUTH_MODE, AUTH_BEARER)
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            new_data = dict(self._reauth_entry.data)
-            if CONF_TOKEN in user_input:
-                new_data[CONF_TOKEN] = (user_input[CONF_TOKEN] or "").strip()
-            if CONF_REFRESH_TOKEN in user_input:
-                new_data[CONF_REFRESH_TOKEN] = (
-                    user_input[CONF_REFRESH_TOKEN] or ""
-                ).strip()
-            if user_input.get(CONF_SSO_SESSION_ID):
-                new_data[CONF_SSO_SESSION_ID] = user_input[CONF_SSO_SESSION_ID].strip()
-            if not new_data.get(CONF_TOKEN) and not new_data.get(CONF_REFRESH_TOKEN):
-                errors["base"] = "missing_token"
+            username = (user_input.get(CONF_USERNAME) or "").strip()
+            password = user_input.get(CONF_PASSWORD) or ""
+            if not username or not password:
+                errors["base"] = "missing_credentials"
             else:
-                self.hass.config_entries.async_update_entry(
-                    self._reauth_entry, data=new_data
-                )
-                await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
-                return self.async_abort(reason="reauth_successful")
+                self._pending = {
+                    CONF_NAME: self._reauth_entry.data.get(CONF_NAME, DEFAULT_NAME),
+                    CONF_SCAN_INTERVAL: self._reauth_entry.data.get(
+                        CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
+                    ),
+                    CONF_USERNAME: username,
+                }
+                return await self._async_login(username, password, errors)
 
-        if auth_mode == AUTH_OAUTH2_REFRESH:
-            schema = vol.Schema(
-                {
-                    vol.Optional(CONF_REFRESH_TOKEN, default=""): _password_selector(),
-                    vol.Optional(CONF_TOKEN, default=""): _password_selector(),
-                }
-            )
-        elif auth_mode == AUTH_TLIFE_POP:
-            schema = vol.Schema(
-                {
-                    vol.Required(CONF_TOKEN, default=""): _password_selector(),
-                    vol.Optional(CONF_SSO_SESSION_ID, default=""): _password_selector(),
-                }
-            )
-        else:
-            schema = vol.Schema(
-                {
-                    vol.Required(CONF_TOKEN, default=""): _password_selector(),
-                }
-            )
         return self.async_show_form(
-            step_id="reauth_confirm", data_schema=schema, errors=errors
+            step_id="reauth_confirm", data_schema=self._reauth_schema(), errors=errors
         )
 
 
 class SyncUpDriveOptionsFlow(OptionsFlow):
-    """Handle options updates for an existing SyncUP DRIVE config entry."""
+    """Polling interval and privacy options for an existing entry."""
 
     def _current(self, key: str, default: Any = None) -> Any:
-        """Return current option or config data value."""
         if key in self.config_entry.options:
             return self.config_entry.options[key]
         return self.config_entry.data.get(key, default)
@@ -658,161 +363,22 @@ class SyncUpDriveOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Display mode-appropriate options form."""
-        mode = self._current(CONF_MODE, MODE_DEMO)
-        errors: dict[str, str] = {}
-
+        """Show and save the two user-tunable options."""
         if user_input is not None:
-            if mode == MODE_TLIFE_API:
-                base_url = (user_input.get(CONF_BASE_URL) or "").strip()
-                if not _is_valid_http_url(base_url):
-                    errors[CONF_BASE_URL] = "invalid_url"
-                headers_str = (user_input.get(CONF_HEADERS) or "").strip()
-                if headers_str:
-                    try:
-                        _validate_json_object_str(headers_str)
-                    except ValueError:
-                        errors[CONF_HEADERS] = "invalid_json"
-                profile_str = (user_input.get(CONF_ENDPOINT_PROFILE) or "").strip()
-                if profile_str:
-                    try:
-                        _validate_json_object_str(profile_str)
-                    except ValueError:
-                        errors[CONF_ENDPOINT_PROFILE] = "invalid_json"
+            return self.async_create_entry(title="", data=dict(user_input))
 
-            if not errors:
-                return self.async_create_entry(title="", data=dict(user_input))
-
-        if mode == MODE_DEMO:
-            schema = vol.Schema(
-                {
-                    vol.Optional(
-                        CONF_DEMO_SIMULATE,
-                        default=bool(
-                            self._current(CONF_DEMO_SIMULATE, DEFAULT_DEMO_SIMULATE)
-                        ),
-                    ): BooleanSelector(),
-                    vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=int(
-                            self._current(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-                        ),
-                    ): _scan_interval_selector(),
-                    vol.Optional(
-                        CONF_REDACT_COORDINATES,
-                        default=bool(
-                            self._current(
-                                CONF_REDACT_COORDINATES, DEFAULT_REDACT_COORDINATES
-                            )
-                        ),
-                    ): BooleanSelector(),
-                }
-            )
-        elif mode == MODE_WEBHOOK:
-            schema = vol.Schema(
-                {
-                    vol.Optional(
-                        CONF_WEBHOOK_SECRET,
-                        default=str(self._current(CONF_WEBHOOK_SECRET, "") or ""),
-                    ): _password_selector(),
-                    vol.Optional(
-                        CONF_REDACT_COORDINATES,
-                        default=bool(
-                            self._current(
-                                CONF_REDACT_COORDINATES, DEFAULT_REDACT_COORDINATES
-                            )
-                        ),
-                    ): BooleanSelector(),
-                }
-            )
-        else:
-            schema = vol.Schema(
-                {
-                    vol.Required(
-                        CONF_BASE_URL,
-                        default=str(self._current(CONF_BASE_URL, "") or ""),
-                    ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
-                    vol.Optional(
-                        CONF_VEHICLES_ENDPOINT,
-                        default=str(self._current(CONF_VEHICLES_ENDPOINT, "") or ""),
-                    ): TextSelector(),
-                    vol.Optional(
-                        CONF_HTTP_METHOD,
-                        default=str(
-                            self._current(CONF_HTTP_METHOD, DEFAULT_HTTP_METHOD)
-                        ),
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=HTTP_METHODS, mode=SelectSelectorMode.DROPDOWN
-                        )
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_SCAN_INTERVAL,
+                    default=int(self._current(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)),
+                ): _scan_interval_selector(),
+                vol.Optional(
+                    CONF_REDACT_COORDINATES,
+                    default=bool(
+                        self._current(CONF_REDACT_COORDINATES, DEFAULT_REDACT_COORDINATES)
                     ),
-                    vol.Optional(
-                        CONF_AUTH_MODE,
-                        default=str(self._current(CONF_AUTH_MODE, AUTH_NONE)),
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=AUTH_MODES,
-                            mode=SelectSelectorMode.DROPDOWN,
-                            translation_key="auth_mode",
-                        )
-                    ),
-                    vol.Optional(
-                        CONF_TOKEN,
-                        default=str(self._current(CONF_TOKEN, "") or ""),
-                    ): _password_selector(),
-                    vol.Optional(
-                        CONF_REFRESH_TOKEN,
-                        default=str(self._current(CONF_REFRESH_TOKEN, "") or ""),
-                    ): _password_selector(),
-                    vol.Optional(
-                        CONF_TOKEN_URL,
-                        default=str(self._current(CONF_TOKEN_URL, "") or ""),
-                    ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
-                    vol.Optional(
-                        CONF_CLIENT_ID,
-                        default=str(self._current(CONF_CLIENT_ID, "") or ""),
-                    ): TextSelector(),
-                    vol.Optional(
-                        CONF_CLIENT_SECRET,
-                        default=str(self._current(CONF_CLIENT_SECRET, "") or ""),
-                    ): _password_selector(),
-                    vol.Optional(
-                        CONF_ENDPOINT_PROFILE_PATH,
-                        default=str(
-                            self._current(CONF_ENDPOINT_PROFILE_PATH, "") or ""
-                        ),
-                    ): TextSelector(),
-                    vol.Optional(
-                        CONF_ENDPOINT_PROFILE,
-                        default=str(self._current(CONF_ENDPOINT_PROFILE, "") or ""),
-                    ): _multiline_text_selector(),
-                    vol.Optional(
-                        CONF_HEADERS,
-                        default=str(self._current(CONF_HEADERS, "") or ""),
-                    ): _multiline_text_selector(),
-                    vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=int(
-                            self._current(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-                        ),
-                    ): _scan_interval_selector(),
-                    vol.Optional(
-                        CONF_VERIFY_SSL,
-                        default=bool(
-                            self._current(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL)
-                        ),
-                    ): BooleanSelector(),
-                    vol.Optional(
-                        CONF_REDACT_COORDINATES,
-                        default=bool(
-                            self._current(
-                                CONF_REDACT_COORDINATES, DEFAULT_REDACT_COORDINATES
-                            )
-                        ),
-                    ): BooleanSelector(),
-                }
-            )
-
-        return self.async_show_form(
-            step_id="init", data_schema=schema, errors=errors
+                ): BooleanSelector(),
+            }
         )
+        return self.async_show_form(step_id="init", data_schema=schema)

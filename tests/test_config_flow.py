@@ -1,41 +1,46 @@
-"""Tests for SyncUpDriveConfigFlow and SyncUpDriveOptionsFlow."""
+"""Tests for the self-guided SyncUpDriveConfigFlow and options flow.
+
+The flow's live T-Mobile calls (DAT self-provision, password login, id_token mint)
+are monkeypatched; these tests exercise the step/branch logic, error mapping, and
+the stored entry data — not the network.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import json
+from types import SimpleNamespace
 
 from homeassistant.config_entries import ConfigEntry
 
-from custom_components.syncup_drive.api import SyncUpDriveAuthError, SyncUpDriveConnectionError
+from custom_components.syncup_drive import config_flow as cf
 from custom_components.syncup_drive.config_flow import (
+    CONF_PASSWORD,
+    CONF_USERNAME,
     SyncUpDriveConfigFlow,
     SyncUpDriveOptionsFlow,
 )
 from custom_components.syncup_drive.const import (
-    AUTH_BEARER,
-    AUTH_NONE,
-    AUTH_OAUTH2_REFRESH,
+    AUTH_TLIFE_POP,
     CONF_AUTH_MODE,
-    CONF_BASE_URL,
-    CONF_DEMO_SIMULATE,
-    CONF_ENDPOINT_PROFILE,
-    CONF_HEADERS,
+    CONF_DAT,
+    CONF_DAT_DEVICE_ID,
+    CONF_DH_PRIVATE_KEY,
     CONF_MODE,
-    CONF_NAME,
+    CONF_POP_PRIVATE_KEY,
     CONF_REDACT_COORDINATES,
-    CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
+    CONF_SSO_SESSION_ID,
     CONF_TOKEN,
-    CONF_TOKEN_URL,
-    CONF_VEHICLES_ENDPOINT,
-    CONF_WEBHOOK_ID,
-    CONF_WEBHOOK_SECRET,
-    DEFAULT_ENDPOINT_PROFILE,
-    MODE_DEMO,
+    CONF_USER_ID,
+    DOMAIN,
     MODE_TLIFE_API,
-    MODE_WEBHOOK,
 )
+from custom_components.syncup_drive.tlife_auth import (
+    IdTokenResult,
+    RasLoginError,
+    RasLoginResult,
+)
+from custom_components.syncup_drive.tlife_dat import DatProvisionError
 
 
 def _make_flow(hass) -> SyncUpDriveConfigFlow:
@@ -44,196 +49,217 @@ def _make_flow(hass) -> SyncUpDriveConfigFlow:
     return flow
 
 
+def _patch_provision(monkeypatch) -> None:
+    async def _fake_provision(session, base, key_material, **kwargs):
+        return SimpleNamespace(dat="the-dat", device_id_b64="dev-id", dat_pk="DATPK")
+
+    monkeypatch.setattr(cf, "self_provision_dat", _fake_provision)
+
+
+def _patch_login(monkeypatch, result: RasLoginResult | Exception) -> None:
+    async def _fake_login(session, base, **kwargs):
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(cf, "async_ras_login", _fake_login)
+
+
 class TestConfigFlow:
-    def test_demo_mode_flow(self, hass) -> None:
+    def test_user_step_shows_form(self, hass) -> None:
         flow = _make_flow(hass)
-        step1 = asyncio.run(flow.async_step_user())
-        assert step1["type"] == "form"
-        assert step1["step_id"] == "user"
+        res = asyncio.run(flow.async_step_user())
+        assert res["type"] == "form"
+        assert res["step_id"] == "user"
 
-        step_demo = asyncio.run(flow.async_step_user({CONF_MODE: MODE_DEMO}))
-        assert step_demo["type"] == "form"
-        assert step_demo["step_id"] == "demo"
+    def test_missing_credentials(self, hass) -> None:
+        flow = _make_flow(hass)
+        res = asyncio.run(flow.async_step_user({CONF_USERNAME: "", CONF_PASSWORD: ""}))
+        assert res["type"] == "form"
+        assert res["errors"]["base"] == "missing_credentials"
 
-        result = asyncio.run(
-            flow.async_step_demo(
-                {
-                    CONF_NAME: "My Demo",
-                    CONF_DEMO_SIMULATE: True,
-                    CONF_SCAN_INTERVAL: 30,
-                    CONF_REDACT_COORDINATES: True,
-                }
-            )
+    def test_successful_login_no_mfa_creates_entry(self, hass, monkeypatch) -> None:
+        _patch_provision(monkeypatch)
+        _patch_login(
+            monkeypatch,
+            RasLoginResult(
+                id_token="id-tok",
+                sso_session_id="sso-1",
+                user_id="U-1",
+                web_view_url=None,
+                needs_mfa=False,
+                expires_at=9999999999.0,
+                raw={},
+            ),
         )
-        assert result["type"] == "create_entry"
-        assert result["title"] == "My Demo"
-        assert result["data"][CONF_MODE] == MODE_DEMO
-        assert result["data"][CONF_SCAN_INTERVAL] == 30
-
-    def test_webhook_mode_flow_generates_id(self, hass) -> None:
         flow = _make_flow(hass)
-        asyncio.run(flow.async_step_user({CONF_MODE: MODE_WEBHOOK}))
-        result = asyncio.run(
-            flow.async_step_webhook(
-                {
-                    CONF_NAME: "Tasker Push",
-                    CONF_WEBHOOK_ID: "",
-                    CONF_WEBHOOK_SECRET: "mysecret",
-                    CONF_REDACT_COORDINATES: False,
-                }
-            )
-        )
-        assert result["type"] == "create_entry"
-        assert result["data"][CONF_MODE] == MODE_WEBHOOK
-        assert len(result["data"][CONF_WEBHOOK_ID]) >= 16
-        assert result["data"][CONF_WEBHOOK_SECRET] == "mysecret"
-        assert result["data"][CONF_REDACT_COORDINATES] is False
-
-    def test_tlife_api_validation_errors(self, hass) -> None:
-        flow = _make_flow(hass)
-        asyncio.run(flow.async_step_user({CONF_MODE: MODE_TLIFE_API}))
-
         res = asyncio.run(
-            flow.async_step_tlife_api(
-                {
-                    CONF_BASE_URL: "not-a-url",
-                    CONF_HEADERS: "{bad json",
-                    CONF_ENDPOINT_PROFILE: "[]",
-                    CONF_AUTH_MODE: AUTH_NONE,
-                }
+            flow.async_step_user(
+                {CONF_USERNAME: "+15555550100", CONF_PASSWORD: "pw", CONF_SCAN_INTERVAL: 45}
             )
+        )
+        assert res["type"] == "create_entry"
+        data = res["data"]
+        assert data[CONF_MODE] == MODE_TLIFE_API
+        assert data[CONF_AUTH_MODE] == AUTH_TLIFE_POP
+        assert data[CONF_TOKEN] == "id-tok"
+        assert data[CONF_USER_ID] == "U-1"
+        assert data[CONF_SSO_SESSION_ID] == "sso-1"
+        assert data[CONF_DAT] == "the-dat"
+        assert data[CONF_DAT_DEVICE_ID] == "dev-id"
+        assert data[CONF_SCAN_INTERVAL] == 45
+        assert "BEGIN" in data[CONF_POP_PRIVATE_KEY]
+        assert "BEGIN" in data[CONF_DH_PRIVATE_KEY]
+        assert CONF_PASSWORD not in data  # password is never persisted
+
+    def test_invalid_auth_maps_error(self, hass, monkeypatch) -> None:
+        _patch_provision(monkeypatch)
+        _patch_login(monkeypatch, RasLoginError("bad creds"))
+        flow = _make_flow(hass)
+        res = asyncio.run(
+            flow.async_step_user({CONF_USERNAME: "u", CONF_PASSWORD: "bad"})
         )
         assert res["type"] == "form"
-        assert res["errors"][CONF_BASE_URL] == "invalid_url"
-        assert res["errors"][CONF_HEADERS] == "invalid_json"
-        assert res["errors"][CONF_ENDPOINT_PROFILE] == "invalid_json"
+        assert res["step_id"] == "user"
+        assert res["errors"]["base"] == "invalid_auth"
 
-    def test_tlife_api_bearer_flow_success_and_auth_error(self, hass, monkeypatch) -> None:
+    def test_cannot_connect_when_provision_fails(self, hass, monkeypatch) -> None:
+        async def _boom(*a, **k):
+            raise DatProvisionError("down")
+
+        monkeypatch.setattr(cf, "self_provision_dat", _boom)
         flow = _make_flow(hass)
-        asyncio.run(flow.async_step_user({CONF_MODE: MODE_TLIFE_API}))
-        auth_form = asyncio.run(
-            flow.async_step_tlife_api(
-                {
-                    CONF_NAME: "My API",
-                    CONF_BASE_URL: "https://api.example.invalid",
-                    CONF_VEHICLES_ENDPOINT: "/v1/vehicles",
-                    CONF_AUTH_MODE: AUTH_BEARER,
-                    CONF_ENDPOINT_PROFILE: json.dumps(DEFAULT_ENDPOINT_PROFILE),
-                }
-            )
-        )
-        assert auth_form["type"] == "form"
-        assert auth_form["step_id"] == "tlife_auth"
-
-        # Missing token
-        missing = asyncio.run(flow.async_step_tlife_auth({CONF_TOKEN: ""}))
-        assert missing["errors"][CONF_TOKEN] == "missing_token"
-
-        # Auth failure from client
-        async def _fail_auth(self):
-            raise SyncUpDriveAuthError("401")
-
-        monkeypatch.setattr(
-            "custom_components.syncup_drive.config_flow.SyncUpDriveApiClient.async_test_connection",
-            _fail_auth,
-        )
-        bad = asyncio.run(flow.async_step_tlife_auth({CONF_TOKEN: "bad-tok"}))
-        assert bad["type"] == "form"
-        assert bad["errors"]["base"] == "invalid_auth"
-
-        # Connection failure from client
-        async def _fail_conn(self):
-            raise SyncUpDriveConnectionError("down")
-
-        monkeypatch.setattr(
-            "custom_components.syncup_drive.config_flow.SyncUpDriveApiClient.async_test_connection",
-            _fail_conn,
-        )
-        down = asyncio.run(flow.async_step_tlife_auth({CONF_TOKEN: "ok-tok"}))
-        assert down["errors"]["base"] == "cannot_connect"
-
-        # Success
-        async def _ok(self):
-            return {"v1": object()}
-
-        monkeypatch.setattr(
-            "custom_components.syncup_drive.config_flow.SyncUpDriveApiClient.async_test_connection",
-            _ok,
-        )
-        ok = asyncio.run(flow.async_step_tlife_auth({CONF_TOKEN: "good-tok"}))
-        assert ok["type"] == "create_entry"
-        assert ok["data"][CONF_MODE] == MODE_TLIFE_API
-        assert ok["data"][CONF_TOKEN] == "good-tok"
-
-    def test_tlife_api_oauth2_validation(self, hass) -> None:
-        flow = _make_flow(hass)
-        asyncio.run(flow.async_step_user({CONF_MODE: MODE_TLIFE_API}))
-        asyncio.run(
-            flow.async_step_tlife_api(
-                {
-                    CONF_BASE_URL: "https://api.example.invalid",
-                    CONF_AUTH_MODE: AUTH_OAUTH2_REFRESH,
-                }
-            )
-        )
         res = asyncio.run(
-            flow.async_step_tlife_auth(
-                {CONF_TOKEN_URL: "bad", CONF_REFRESH_TOKEN: ""}
+            flow.async_step_user({CONF_USERNAME: "u", CONF_PASSWORD: "pw"})
+        )
+        assert res["type"] == "form"
+        assert res["errors"]["base"] == "cannot_connect"
+
+    def test_mfa_flow_completes(self, hass, monkeypatch) -> None:
+        _patch_provision(monkeypatch)
+        _patch_login(
+            monkeypatch,
+            RasLoginResult(
+                id_token=None,
+                sso_session_id="pending-sso",
+                user_id="U-2",
+                web_view_url="https://verify.example/mfa",
+                needs_mfa=True,
+                expires_at=None,
+                raw={},
+            ),
+        )
+        flow = _make_flow(hass)
+        mfa = asyncio.run(
+            flow.async_step_user({CONF_USERNAME: "u", CONF_PASSWORD: "pw"})
+        )
+        assert mfa["type"] == "form"
+        assert mfa["step_id"] == "mfa"
+        assert mfa["description_placeholders"]["verify_url"] == "https://verify.example/mfa"
+
+        async def _fake_mint(session, base, **kwargs):
+            return IdTokenResult(
+                id_token="id-tok-2", sso_session_id="rolled", expires_at=9999999999.0
+            )
+
+        monkeypatch.setattr(cf, "async_mint_id_token", _fake_mint)
+        done = asyncio.run(flow.async_step_mfa({"confirm": True}))
+        assert done["type"] == "create_entry"
+        assert done["data"][CONF_TOKEN] == "id-tok-2"
+        assert done["data"][CONF_SSO_SESSION_ID] == "rolled"
+        assert done["data"][CONF_USER_ID] == "U-2"
+
+    def test_mfa_incomplete_reshows(self, hass, monkeypatch) -> None:
+        _patch_provision(monkeypatch)
+        _patch_login(
+            monkeypatch,
+            RasLoginResult(
+                id_token=None,
+                sso_session_id="pending-sso",
+                user_id="U-3",
+                web_view_url="https://verify.example/mfa",
+                needs_mfa=True,
+                expires_at=None,
+                raw={},
+            ),
+        )
+        flow = _make_flow(hass)
+        asyncio.run(flow.async_step_user({CONF_USERNAME: "u", CONF_PASSWORD: "pw"}))
+
+        async def _mint_fail(session, base, **kwargs):
+            raise RuntimeError("still pending")
+
+        monkeypatch.setattr(cf, "async_mint_id_token", _mint_fail)
+        res = asyncio.run(flow.async_step_mfa({"confirm": True}))
+        assert res["type"] == "form"
+        assert res["step_id"] == "mfa"
+        assert res["errors"]["base"] == "mfa_incomplete"
+
+    def test_reauth_reuses_keys_and_updates_entry(self, hass, monkeypatch) -> None:
+        # Existing entry with stored device keys.
+        from custom_components.syncup_drive.tlife_dat import DeviceKeyMaterial
+
+        rsa_pem, dh_pem = DeviceKeyMaterial.generate().to_pems()
+        entry = ConfigEntry(
+            entry_id="re_1",
+            domain=DOMAIN,
+            data={
+                CONF_MODE: MODE_TLIFE_API,
+                CONF_USERNAME: "+15555550100",
+                CONF_POP_PRIVATE_KEY: rsa_pem,
+                CONF_DH_PRIVATE_KEY: dh_pem,
+                CONF_TOKEN: "stale",
+            },
+        )
+        hass.config_entries.add_entry(entry)
+
+        captured: dict = {}
+
+        async def _fake_provision(session, base, key_material, **kwargs):
+            # The reused key must match what was stored.
+            captured["rsa"] = key_material.rsa_private_pem
+            return SimpleNamespace(dat="new-dat", device_id_b64="dev-id", dat_pk="PK")
+
+        monkeypatch.setattr(cf, "self_provision_dat", _fake_provision)
+        _patch_login(
+            monkeypatch,
+            RasLoginResult(
+                id_token="fresh-id",
+                sso_session_id="fresh-sso",
+                user_id="U-1",
+                web_view_url=None,
+                needs_mfa=False,
+                expires_at=9999999999.0,
+                raw={},
+            ),
+        )
+
+        flow = _make_flow(hass)
+        flow.context = {"entry_id": entry.entry_id}
+        form = asyncio.run(flow.async_step_reauth(dict(entry.data)))
+        assert form["step_id"] == "reauth_confirm"
+
+        res = asyncio.run(
+            flow.async_step_reauth_confirm(
+                {CONF_USERNAME: "+15555550100", CONF_PASSWORD: "pw"}
             )
         )
-        assert res["errors"][CONF_TOKEN_URL] == "invalid_url"
-        assert res["errors"][CONF_REFRESH_TOKEN] == "missing_token"
+        assert res["type"] == "abort"
+        assert res["reason"] == "reauth_successful"
+        assert captured["rsa"] == rsa_pem  # stored key reused (cnf stays stable)
+        assert entry.data[CONF_TOKEN] == "fresh-id"
+        assert entry.data[CONF_SSO_SESSION_ID] == "fresh-sso"
 
-    def test_options_flow_all_modes(self, hass) -> None:
-        # Demo options
-        demo_entry = ConfigEntry(entry_id="d1", data={CONF_MODE: MODE_DEMO})
-        opt = SyncUpDriveConfigFlow.async_get_options_flow(demo_entry)
-        assert isinstance(opt, SyncUpDriveOptionsFlow)
-        opt.config_entry = demo_entry
+    def test_options_flow(self, hass) -> None:
+        entry = ConfigEntry(entry_id="o1", data={CONF_MODE: MODE_TLIFE_API})
+        opt = SyncUpDriveOptionsFlow()
+        opt.config_entry = entry
         opt.hass = hass
         form = asyncio.run(opt.async_step_init())
         assert form["type"] == "form"
-        saved = asyncio.run(opt.async_step_init({CONF_SCAN_INTERVAL: 120, CONF_DEMO_SIMULATE: False}))
+        saved = asyncio.run(
+            opt.async_step_init({CONF_SCAN_INTERVAL: 120, CONF_REDACT_COORDINATES: False})
+        )
         assert saved["type"] == "create_entry"
         assert saved["data"][CONF_SCAN_INTERVAL] == 120
-
-        # Webhook options
-        wh_entry = ConfigEntry(entry_id="w1", data={CONF_MODE: MODE_WEBHOOK})
-        opt_wh = SyncUpDriveOptionsFlow()
-        opt_wh.config_entry = wh_entry
-        opt_wh.hass = hass
-        saved_wh = asyncio.run(opt_wh.async_step_init({CONF_WEBHOOK_SECRET: "newsec"}))
-        assert saved_wh["type"] == "create_entry"
-
-        # API options validation error
-        api_entry = ConfigEntry(
-            entry_id="a1",
-            data={CONF_MODE: MODE_TLIFE_API, CONF_BASE_URL: "https://api.example.invalid"},
-        )
-        opt_api = SyncUpDriveOptionsFlow()
-        opt_api.config_entry = api_entry
-        opt_api.hass = hass
-        err = asyncio.run(
-            opt_api.async_step_init(
-                {
-                    CONF_BASE_URL: "bad-url",
-                    CONF_HEADERS: "not-json",
-                    CONF_ENDPOINT_PROFILE: "123",
-                }
-            )
-        )
-        assert err["type"] == "form"
-        assert err["errors"][CONF_BASE_URL] == "invalid_url"
-        assert err["errors"][CONF_HEADERS] == "invalid_json"
-        assert err["errors"][CONF_ENDPOINT_PROFILE] == "invalid_json"
-
-        ok = asyncio.run(
-            opt_api.async_step_init(
-                {
-                    CONF_BASE_URL: "https://api.example.invalid",
-                    CONF_HEADERS: '{"X-App": "1"}',
-                    CONF_ENDPOINT_PROFILE: json.dumps(DEFAULT_ENDPOINT_PROFILE),
-                }
-            )
-        )
-        assert ok["type"] == "create_entry"
+        assert saved["data"][CONF_REDACT_COORDINATES] is False

@@ -169,19 +169,20 @@ class SyncUpDriveAuthManager:
         return self._pop_signer
 
     def build_pop_header(
-        self, method: str, uri: str, headers: dict[str, str]
+        self, method: str, uri: str, headers: dict[str, str], *, body: str = ""
     ) -> str | None:
         """Return the ``x-authorization`` PoP token for a request, or None.
 
         ``uri`` must be the request path including any query string; ``headers`` the
         (near-)final header set that will be sent, so signed values match the wire.
-        Returns None when not in T-Life PoP mode.
+        ``body`` is the exact request body (for POST/PUT), which is folded into the
+        PoP digest. Returns None when not in T-Life PoP mode.
         """
         if self._config.mode != AUTH_TLIFE_POP:
             return None
         signer = self._get_pop_signer()
         return signer.sign(
-            method, uri, headers, ehts_fields=self._config.pop_ehts_fields
+            method, uri, headers, body=body, ehts_fields=self._config.pop_ehts_fields
         )
 
     async def async_get_access_token(self, session: Any) -> str | None:

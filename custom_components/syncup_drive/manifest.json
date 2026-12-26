@@ -3,7 +3,7 @@
   "name": "T-Mobile SyncUP DRIVE",
   "codeowners": ["@svnsundar"],
   "config_flow": true,
-  "dependencies": ["http", "webhook"],
+  "dependencies": [],
   "documentation": "https://github.com/svnsundar/syncup-drive",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/svnsundar/syncup-drive/issues",

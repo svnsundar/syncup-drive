@@ -382,6 +382,21 @@ def _install_homeassistant_stub() -> None:
         def async_abort(self, *, reason: str) -> dict[str, Any]:
             return {"type": "abort", "reason": reason}
 
+        def async_update_reload_and_abort(
+            self,
+            entry: Any,
+            *,
+            data: dict[str, Any] | None = None,
+            options: dict[str, Any] | None = None,
+            reason: str = "reauth_successful",
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            if self.hass is not None and (data is not None or options is not None):
+                self.hass.config_entries.async_update_entry(
+                    entry, data=data, options=options
+                )
+            return {"type": "abort", "reason": reason}
+
     class OptionsFlow:
         def __init__(self) -> None:
             self.config_entry: Any = None
