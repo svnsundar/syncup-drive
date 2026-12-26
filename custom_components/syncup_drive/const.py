@@ -27,12 +27,34 @@ OPERATING_MODES: Final[list[str]] = [
 AUTH_NONE: Final = "none"
 AUTH_BEARER: Final = "bearer"
 AUTH_OAUTH2_REFRESH: Final = "oauth2_refresh"
+# Sender-constrained T-Life auth: access token + per-request PoP (x-authorization).
+AUTH_TLIFE_POP: Final = "tlife_pop"
 
 AUTH_MODES: Final[list[str]] = [
     AUTH_NONE,
     AUTH_BEARER,
     AUTH_OAUTH2_REFRESH,
+    AUTH_TLIFE_POP,
 ]
+
+# --- T-Life (com.tmobile.tuesdays) SyncUP DRIVE backend --------------------------
+# Hosts and paths reverse-engineered from a decrypted 12.6.1 capture; see
+# docs/TLIFE_RECON_FINDINGS.md. These are observed endpoints, not guesses.
+TLIFE_BASE_URL: Final = "https://t-life.t-mobile.com/"
+TLIFE_DAT_BASE_URL: Final = "https://brass.account.t-mobile.com/"
+
+# syncup/v3/auth/* endpoints (relative to TLIFE_BASE_URL)
+TLIFE_EP_DASHBOARD: Final = "syncup/v3/auth/fetch/dashboard"
+TLIFE_EP_THING_BY_ID: Final = "syncup/v3/auth/fetch/thingsById/{thing_id}"
+TLIFE_EP_LOCATION_HISTORY: Final = "syncup/v3/auth/fetch/location-history"
+TLIFE_EP_TRIP: Final = "syncup/v3/auth/drive/things/{thing_id}/trips/{trip_id}"
+TLIFE_EP_SIGNALR_NEGOTIATE: Final = "syncup/v3/auth/signalr/negotiate"
+
+# Auth header names used by the T-Life gateway.
+TLIFE_HDR_AUTHORIZATION: Final = "authorization"
+TLIFE_HDR_ORIGINATOR: Final = "x-auth-originator"
+TLIFE_HDR_POP: Final = "x-authorization"
+TLIFE_HDR_SUBSCRIPTION_KEY: Final = "x-subscription-key"
 
 # Configuration & options keys
 CONF_MODE: Final = "mode"

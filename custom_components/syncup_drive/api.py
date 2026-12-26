@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from .auth import SyncUpDriveAuthManager
 from .const import (
@@ -618,18 +618,32 @@ class SyncUpDriveApiClient:
         """Return the resolved vehicles endpoint URL."""
         return _build_url(self._base_url, self._vehicles_endpoint)
 
-    async def _build_headers(self) -> dict[str, str]:
-        """Build request headers combining defaults, custom headers, and auth."""
+    async def _build_headers(self, url: str | None = None) -> dict[str, str]:
+        """Build request headers combining defaults, custom headers, and auth.
+
+        When ``url`` is given and the auth manager is in T-Life PoP mode, the
+        per-request ``x-authorization`` token is computed last, over the final
+        header set and the request's path+query, so the signed values match what
+        is sent on the wire.
+        """
         headers: dict[str, str] = {"Accept": "application/json"}
         headers.update(self._headers)
         if self._auth_manager is not None:
             await self._auth_manager.async_get_access_token(self._session)
             headers.update(self._auth_manager.get_headers())
+            if url is not None:
+                split = urlsplit(url)
+                uri = split.path + (f"?{split.query}" if split.query else "")
+                pop = self._auth_manager.build_pop_header(
+                    self._http_method, uri, headers
+                )
+                if pop:
+                    headers["x-authorization"] = pop
         return headers
 
     async def _request_json(self, url: str, *, allow_refresh: bool = True) -> Any:
         """Execute HTTP request with timeout, SSL setting, and single 401 refresh retry."""
-        headers = await self._build_headers()
+        headers = await self._build_headers(url)
 
         request_kwargs: dict[str, Any] = {"headers": headers}
         if aiohttp is not None:

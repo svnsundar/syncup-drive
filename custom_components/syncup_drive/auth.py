@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-import time
 from typing import Any
 
-from .const import AUTH_BEARER, AUTH_NONE, AUTH_OAUTH2_REFRESH, DEFAULT_REQUEST_TIMEOUT
+from .const import (
+    AUTH_BEARER,
+    AUTH_NONE,
+    AUTH_OAUTH2_REFRESH,
+    AUTH_TLIFE_POP,
+    DEFAULT_REQUEST_TIMEOUT,
+    TLIFE_HDR_AUTHORIZATION,
+    TLIFE_HDR_ORIGINATOR,
+    TLIFE_HDR_SUBSCRIPTION_KEY,
+)
 
 try:
     import aiohttp
@@ -35,6 +44,17 @@ class AuthConfig:
     expires_at: float | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
 
+    # --- T-Life sender-constrained (PoP) auth (mode == AUTH_TLIFE_POP) ---
+    # The device RSA private key (PEM) used to sign per-request PoP tokens; it must
+    # match the key registered via dat/v2/initRegistration and bound into the access
+    # token's `cnf` claim. The originator token duplicates the access token in the
+    # `x-auth-originator` header; subscription_key is the Apigee `x-subscription-key`.
+    pop_private_key_pem: str | None = None
+    originator_token: str | None = None
+    subscription_key: str | None = None
+    # Optional override of the signed-field order; defaults to pop.DEFAULT_EHTS_FIELDS.
+    pop_ehts_fields: list[str] | None = None
+
 
 class SyncUpDriveAuthManager:
     """Manage auth headers and optional OAuth2 token refresh."""
@@ -53,6 +73,7 @@ class SyncUpDriveAuthManager:
         self._timeout = timeout
         self._verify_ssl = verify_ssl
         self._refresh_lock = asyncio.Lock()
+        self._pop_signer: Any = None
 
     @property
     def mode(self) -> str:
@@ -81,7 +102,14 @@ class SyncUpDriveAuthManager:
         return bool(self._config.token)
 
     def get_headers(self) -> dict[str, str]:
-        """Return HTTP headers including Authorization when configured."""
+        """Return HTTP headers including Authorization when configured.
+
+        For :data:`AUTH_TLIFE_POP` the access token is sent raw (no ``Bearer``
+        prefix) in ``authorization`` and duplicated in ``x-auth-originator``, with
+        the Apigee ``x-subscription-key``. The per-request PoP (``x-authorization``)
+        is added separately by :meth:`build_pop_header`, which needs the final
+        method/URL/header set.
+        """
         headers = dict(self._config.extra_headers)
         if self._config.mode in {AUTH_BEARER, AUTH_OAUTH2_REFRESH} and self._config.token:
             token = self._config.token.strip()
@@ -89,7 +117,43 @@ class SyncUpDriveAuthManager:
                 headers["Authorization"] = token
             else:
                 headers["Authorization"] = f"Bearer {token}"
+        elif self._config.mode == AUTH_TLIFE_POP and self._config.token:
+            token = self._config.token.strip()
+            headers[TLIFE_HDR_AUTHORIZATION] = token
+            headers[TLIFE_HDR_ORIGINATOR] = (self._config.originator_token or token).strip()
+            if self._config.subscription_key:
+                headers[TLIFE_HDR_SUBSCRIPTION_KEY] = self._config.subscription_key.strip()
         return headers
+
+    def _get_pop_signer(self) -> Any:
+        """Lazily build the PoP signer from the configured device key."""
+        if self._pop_signer is None:
+            if not self._config.pop_private_key_pem:
+                from .api import SyncUpDriveAuthError
+
+                raise SyncUpDriveAuthError(
+                    "T-Life PoP auth requires a device private key (pop_private_key_pem)"
+                )
+            from .pop import PopSigner
+
+            self._pop_signer = PopSigner.from_pem(self._config.pop_private_key_pem)
+        return self._pop_signer
+
+    def build_pop_header(
+        self, method: str, uri: str, headers: dict[str, str]
+    ) -> str | None:
+        """Return the ``x-authorization`` PoP token for a request, or None.
+
+        ``uri`` must be the request path including any query string; ``headers`` the
+        (near-)final header set that will be sent, so signed values match the wire.
+        Returns None when not in T-Life PoP mode.
+        """
+        if self._config.mode != AUTH_TLIFE_POP:
+            return None
+        signer = self._get_pop_signer()
+        return signer.sign(
+            method, uri, headers, ehts_fields=self._config.pop_ehts_fields
+        )
 
     async def async_get_access_token(self, session: Any) -> str | None:
         """Return a valid access token, refreshing first if expired."""
@@ -106,6 +170,13 @@ class SyncUpDriveAuthManager:
         if self._config.mode == AUTH_OAUTH2_REFRESH:
             if not self._config.token or self.is_expired:
                 return await self.async_refresh_token(session)
+            return self._config.token
+
+        if self._config.mode == AUTH_TLIFE_POP:
+            if not self._config.token:
+                from .api import SyncUpDriveAuthError
+
+                raise SyncUpDriveAuthError("T-Life PoP auth requires an access token")
             return self._config.token
 
         from .api import SyncUpDriveAuthError
