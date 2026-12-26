@@ -204,6 +204,10 @@ class PopSigner:
         for synthetic in _SYNTHETIC_FIELDS:
             if synthetic not in fields:
                 fields.append(synthetic)
+        # POST requests sign the request body too; append it if the caller did not
+        # already place a ``body`` field in the ehts list.
+        if body and "body" not in fields:
+            fields.append("body")
 
         values: dict[str, str] = {k: v for k, v in headers.items()}
         values["http-method"] = method.upper()

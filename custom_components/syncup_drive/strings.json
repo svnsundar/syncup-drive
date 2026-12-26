@@ -3,85 +3,38 @@
     "step": {
       "user": {
         "title": "T-Mobile SyncUP DRIVE",
-        "description": "Choose how Home Assistant should receive SyncUP DRIVE vehicle data. T-Mobile retired the legacy Mojio API in March 2025 and moved SD-7000T1 devices into T-Life with no public consumer API.",
+        "description": "Sign in with your T-Mobile ID. Home Assistant generates its own device key, registers it with T-Mobile, and polls your SyncUP DRIVE vehicles automatically. Your password is used once to sign in and is never stored.",
         "data": {
-          "mode": "Operating mode"
-        }
-      },
-      "demo": {
-        "title": "Configure Demo Mode",
-        "description": "Creates two realistic sample vehicles so you can test entities, trackers, and dashboards immediately without any external account.",
-        "data": {
+          "username": "T-Mobile ID (phone number or email)",
+          "password": "Password",
           "name": "Entry name",
-          "demo_simulate": "Simulate live movement and telemetry",
-          "scan_interval": "Update interval (seconds)",
-          "redact_coordinates": "Redact coordinates and addresses in diagnostics"
+          "scan_interval": "Polling interval (seconds)"
         }
       },
-      "webhook": {
-        "title": "Configure Webhook Mode",
-        "description": "Push-only mode for Tasker, scripts, or automations. Leave the webhook ID blank to generate a unique ID automatically.",
+      "mfa": {
+        "title": "Verify your identity",
+        "description": "T-Mobile needs to verify this sign-in. Open this link, complete the verification (push, SMS code, or ID check), then come back and press Submit:\n\n{verify_url}",
         "data": {
-          "name": "Entry name",
-          "webhook_id": "Webhook ID (optional)",
-          "webhook_secret": "Webhook secret (optional)",
-          "redact_coordinates": "Redact coordinates and addresses in diagnostics"
-        }
-      },
-      "tlife_api": {
-        "title": "Configure Custom REST API Profile",
-        "description": "Supply a REST endpoint and JSON-path mapping discovered from your own T-Life session (for example using tools/har_to_adapter.py). No T-Mobile URLs are hardcoded.",
-        "data": {
-          "name": "Entry name",
-          "base_url": "API base URL",
-          "vehicles_endpoint": "Vehicles endpoint path",
-          "http_method": "HTTP method",
-          "auth_mode": "Authentication mode",
-          "endpoint_profile_path": "Endpoint profile JSON file path (optional)",
-          "endpoint_profile": "Endpoint profile JSON (inline)",
-          "headers": "Custom HTTP headers JSON (optional)",
-          "scan_interval": "Polling interval (seconds)",
-          "verify_ssl": "Verify SSL certificates",
-          "redact_coordinates": "Redact coordinates and addresses in diagnostics"
-        }
-      },
-      "tlife_auth": {
-        "title": "API Authentication",
-        "description": "Enter credentials for your configured REST endpoint.",
-        "data": {
-          "token": "Bearer / access token",
-          "refresh_token": "OAuth2 refresh token",
-          "token_url": "OAuth2 token endpoint URL",
-          "client_id": "OAuth2 client ID (optional)",
-          "client_secret": "OAuth2 client secret (optional)",
-          "token_scope": "OAuth2 scope (optional)",
-          "originator_token": "T-Life originator token (x-auth-originator; optional, defaults to access token)",
-          "subscription_key": "T-Life subscription key (x-subscription-key; optional)",
-          "pop_private_key": "Device PoP private key (PEM; leave blank to generate a new key)",
-          "sso_session_id": "T-Life sso_session (enables re-auth without full login; optional)",
-          "user_id": "T-Mobile line / user id for sso refresh (optional)"
+          "confirm": "I've completed verification"
         }
       },
       "reauth_confirm": {
         "title": "Re-authenticate SyncUP DRIVE",
-        "description": "Your API token was rejected or expired. Enter updated credentials to resume polling.",
+        "description": "Your T-Mobile session expired. Sign in again to resume polling. Your device key is reused, so nothing else needs reconfiguring.",
         "data": {
-          "token": "Bearer / access token",
-          "refresh_token": "OAuth2 refresh token",
-          "sso_session_id": "Fresh sso_session (optional)"
+          "username": "T-Mobile ID (phone number or email)",
+          "password": "Password"
         }
       }
     },
     "error": {
-      "cannot_connect": "Unable to connect to the configured endpoint.",
-      "invalid_auth": "Authentication failed. Check your token or OAuth2 credentials.",
-      "invalid_json": "Must be a valid JSON object.",
-      "invalid_profile": "Endpoint profile could not be loaded or did not match the API response.",
-      "invalid_url": "Enter a valid URL starting with http:// or https://.",
-      "missing_token": "Provide the required token credential."
+      "cannot_connect": "Couldn't reach T-Mobile. Check your internet connection and try again.",
+      "invalid_auth": "Sign-in failed. Check your T-Mobile ID and password.",
+      "missing_credentials": "Enter both your T-Mobile ID and password.",
+      "mfa_incomplete": "Verification isn't complete yet. Finish it in the link above, then press Submit."
     },
     "abort": {
-      "already_configured": "This webhook or endpoint is already configured.",
+      "already_configured": "This T-Mobile account is already set up.",
       "reauth_successful": "Re-authentication succeeded."
     }
   },
@@ -89,54 +42,15 @@
     "step": {
       "init": {
         "title": "SyncUP DRIVE Options",
-        "description": "Adjust polling, privacy, or connection settings for this entry.",
+        "description": "Adjust how often Home Assistant polls and whether diagnostics redact location data.",
         "data": {
-          "demo_simulate": "Simulate live movement and telemetry",
           "scan_interval": "Polling interval (seconds)",
-          "webhook_secret": "Webhook secret (optional)",
-          "base_url": "API base URL",
-          "vehicles_endpoint": "Vehicles endpoint path",
-          "http_method": "HTTP method",
-          "auth_mode": "Authentication mode",
-          "token": "Bearer / access token",
-          "refresh_token": "OAuth2 refresh token",
-          "token_url": "OAuth2 token endpoint URL",
-          "client_id": "OAuth2 client ID (optional)",
-          "client_secret": "OAuth2 client secret (optional)",
-          "endpoint_profile_path": "Endpoint profile JSON file path (optional)",
-          "endpoint_profile": "Endpoint profile JSON (inline)",
-          "headers": "Custom HTTP headers JSON (optional)",
-          "verify_ssl": "Verify SSL certificates",
           "redact_coordinates": "Redact coordinates and addresses in diagnostics"
         }
-      }
-    },
-    "error": {
-      "invalid_json": "Must be a valid JSON object.",
-      "invalid_url": "Enter a valid URL starting with http:// or https://."
-    }
-  },
-  "selector": {
-    "operating_mode": {
-      "options": {
-        "demo": "Demo mode (2 simulated sample vehicles)",
-        "webhook": "Webhook push mode (Tasker / scripts / automations)",
-        "tlife_api": "T-Life API profile mode (custom REST endpoint + JSON-path mapping)"
-      }
-    },
-    "auth_mode": {
-      "options": {
-        "none": "None",
-        "bearer": "Bearer token",
-        "oauth2_refresh": "OAuth2 refresh token"
       }
     }
   },
   "services": {
-    "update_vehicle_state": {
-      "name": "Update vehicle state",
-      "description": "Push or merge vehicle telemetry into SyncUP DRIVE."
-    },
     "refresh": {
       "name": "Refresh vehicles",
       "description": "Request an immediate telemetry refresh for SyncUP DRIVE entries."

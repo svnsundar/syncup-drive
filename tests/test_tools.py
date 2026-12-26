@@ -8,8 +8,7 @@ import sys
 from pathlib import Path
 
 from custom_components.syncup_drive.api import parse_endpoint_profile
-from custom_components.syncup_drive.models import normalize_vehicle_payload
-from tools import har_to_adapter, mitm_syncup_capture, tlife_bridge
+from tools import har_to_adapter, mitm_syncup_capture
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -190,59 +189,10 @@ class TestHarToAdapterAndHaCoreCompat:
         )
         assert "passed" in res.stdout.lower()
 
-
-class TestTlifeBridgeAndSampleProfile:
-    def test_sample_profile_parses_in_ha_core_and_bridge_dry_run(self, tmp_path: Path) -> None:
+    def test_sample_profile_parses_in_ha_core(self) -> None:
         sample_profile_path = REPO_ROOT / "tools" / "sample_endpoint_profile.json"
         profile = json.loads(sample_profile_path.read_text(encoding="utf-8"))
         assert "example.invalid" in profile["base_url"]
-
-        # Verify ha-core parses sample profile cleanly
         ha_vehicles = parse_endpoint_profile(profile, SYNTHETIC_VEHICLE_RESPONSE)
         assert len(ha_vehicles) == 1
         assert ha_vehicles[0].vehicle_id == "veh-101"
-
-        # Verify bridge transformation matches ha-core webhook payload format
-        fixture_path = tmp_path / "fixture.json"
-        fixture_path.write_text(json.dumps(SYNTHETIC_VEHICLE_RESPONSE), encoding="utf-8")
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "tools" / "tlife_bridge.py"),
-                "--profile",
-                str(sample_profile_path),
-                "--fixture",
-                str(fixture_path),
-                "--once",
-                "--dry-run",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        webhook_payload = json.loads(proc.stdout)
-        normalized = normalize_vehicle_payload(webhook_payload)
-        assert normalized.vehicle_id == "veh-101"
-        assert normalized.name == "Family SUV"
-        assert normalized.battery_voltage == 12.62
-        assert normalized.fuel_level_pct == 67.5
-        assert normalized.location is not None and normalized.location.latitude == 37.774929
-        assert [d.code for d in normalized.dtcs] == ["P0420"]
-
-        # Verify bridge also supports ha-core's vehicles_path / fields nested format
-        nested_payloads = tlife_bridge.map_response_to_webhook_payloads(
-            {
-                "vehicles_path": "vehicles",
-                "fields": {
-                    "vehicle_id": "id",
-                    "name": "name",
-                    "location": {"latitude": "loc.lat", "longitude": "loc.lon"},
-                    "fuel_level_pct": "fuel",
-                },
-            },
-            {"vehicles": [{"id": "n1", "name": "Nested", "loc": {"lat": 40.0, "lon": -74.0}, "fuel": 50}]},
-        )
-        assert len(nested_payloads) == 1
-        nested_state = normalize_vehicle_payload(nested_payloads[0])
-        assert nested_state.vehicle_id == "n1"
-        assert nested_state.location is not None and nested_state.location.latitude == 40.0

@@ -1,9 +1,8 @@
-"""Async API client, declarative profile parser, and demo provider for SyncUP DRIVE."""
+"""Async API client and declarative endpoint-profile parser for SyncUP DRIVE."""
 
 from __future__ import annotations
 
 import json
-import math
 import re
 from pathlib import Path
 from typing import Any
@@ -567,9 +566,7 @@ def _build_url(base_url: str, endpoint: str) -> str:
     """Safely join base_url and endpoint path without fabricating defaults."""
     base = (base_url or "").strip()
     if not base:
-        raise SyncUpDriveConnectionError(
-            "No base_url configured. Supply your discovered endpoint URL or use demo/webhook mode."
-        )
+        raise SyncUpDriveConnectionError("No base_url configured.")
     if not base.startswith(("http://", "https://")):
         raise SyncUpDriveConnectionError(
             "base_url must start with 'http://' or 'https://'"
@@ -699,147 +696,3 @@ class SyncUpDriveApiClient:
     async def async_test_connection(self) -> dict[str, VehicleState]:
         """Validate connectivity, authentication, and profile mapping."""
         return await self.async_fetch_vehicles()
-
-
-class DemoVehicleClient:
-    """Built-in demo data provider with 2 sample vehicles for instant verification."""
-
-    def __init__(self, *, simulate: bool = True) -> None:
-        """Initialize the demo provider."""
-        self._simulate = simulate
-        self._tick = 0
-
-    def fetch_vehicles(self) -> dict[str, VehicleState]:
-        """Return realistic mock telemetry for two sample vehicles."""
-        now = utc_now_iso()
-        tick = self._tick
-        if self._simulate:
-            self._tick += 1
-
-        # Vehicle 1: Family SUV (stationary parked at home unless simulating movement)
-        suv_driving = self._simulate and (tick % 4 in {1, 2})
-        suv_angle = tick * 0.25
-        suv_lat = round(37.7749 + (0.008 * math.sin(suv_angle) if suv_driving else 0.0), 6)
-        suv_lon = round(-122.4194 + (0.008 * math.cos(suv_angle) if suv_driving else 0.0), 6)
-        suv_speed = round(28.0 + 6.0 * math.sin(suv_angle), 1) if suv_driving else 0.0
-        suv_heading = round((suv_angle * 57.2958) % 360.0, 1) if suv_driving else 180.0
-        suv_fuel = round(max(15.0, 72.5 - (tick % 30) * 0.3), 1)
-        suv_odo = round(24318.4 + tick * (0.4 if suv_driving else 0.0), 1)
-        suv_battery = round(14.15 if suv_driving else 12.64, 2)
-
-        suv = VehicleState(
-            vehicle_id="demo_vehicle_1",
-            name="Family SUV",
-            vin="DEMO1HGBH41JXMN109",
-            make="Toyota",
-            model="Highlander",
-            year=2023,
-            device_id="demo-sd7000t1-001",
-            device_model="SD-7000T1",
-            location=VehicleLocation(
-                latitude=suv_lat,
-                longitude=suv_lon,
-                accuracy=8.0,
-                speed_mph=suv_speed,
-                heading=suv_heading,
-                address="123 Demo Way, San Francisco, CA" if not suv_driving else "In transit",
-                timestamp=now,
-            ),
-            fuel_level_pct=suv_fuel,
-            battery_voltage=suv_battery,
-            odometer_miles=suv_odo,
-            speed_mph=suv_speed,
-            ignition_on=suv_driving,
-            is_parked=not suv_driving,
-            is_online=True,
-            check_engine_on=False,
-            low_battery=False,
-            disturbance_alert=False,
-            tow_alert=False,
-            dtcs=[],
-            last_trip=TripSummary(
-                trip_id="demo_trip_101",
-                distance_miles=12.4,
-                duration_seconds=1680,
-                max_speed_mph=58.2,
-                avg_mpg=26.4,
-                started_at="2026-12-23T17:15:00+00:00",
-                ended_at="2026-12-23T17:43:00+00:00",
-            ),
-            signal_strength=85,
-            last_updated=now,
-            raw_data={"source": "demo", "tick": tick},
-        )
-
-        # Vehicle 2: Commuter Sedan (sample DTC & lower battery voltage warning scenario)
-        sedan_driving = self._simulate and (tick % 3 == 0)
-        sedan_angle = tick * 0.35 + 1.1
-        sedan_lat = round(
-            37.7897 + (0.005 * math.cos(sedan_angle) if sedan_driving else 0.0), 6
-        )
-        sedan_lon = round(
-            -122.4014 + (0.005 * math.sin(sedan_angle) if sedan_driving else 0.0), 6
-        )
-        sedan_speed = (
-            round(34.0 + 8.0 * math.cos(sedan_angle), 1) if sedan_driving else 0.0
-        )
-        sedan_fuel = round(max(10.0, 28.0 - (tick % 20) * 0.2), 1)
-        sedan_odo = round(41892.7 + tick * (0.5 if sedan_driving else 0.0), 1)
-        sedan_battery = round(13.85 if sedan_driving else 11.78, 2)
-
-        sedan = VehicleState(
-            vehicle_id="demo_vehicle_2",
-            name="Commuter Sedan",
-            vin="DEMO2JTDKN3DU5A012",
-            make="Honda",
-            model="Civic",
-            year=2021,
-            device_id="demo-sd7000t1-002",
-            device_model="SD-7000T1",
-            location=VehicleLocation(
-                latitude=sedan_lat,
-                longitude=sedan_lon,
-                accuracy=12.0,
-                speed_mph=sedan_speed,
-                heading=round((sedan_angle * 57.2958) % 360.0, 1),
-                address="456 Sample Ave, San Francisco, CA"
-                if not sedan_driving
-                else "Market St Corridor",
-                timestamp=now,
-            ),
-            fuel_level_pct=sedan_fuel,
-            battery_voltage=sedan_battery,
-            odometer_miles=sedan_odo,
-            speed_mph=sedan_speed,
-            ignition_on=sedan_driving,
-            is_parked=not sedan_driving,
-            is_online=True,
-            check_engine_on=True,
-            low_battery=not sedan_driving,
-            disturbance_alert=False,
-            tow_alert=False,
-            dtcs=[
-                VehicleDTC(
-                    code="P0420",
-                    description="Catalyst System Efficiency Below Threshold (Bank 1)",
-                    severity="warning",
-                )
-            ],
-            last_trip=TripSummary(
-                trip_id="demo_trip_204",
-                distance_miles=8.7,
-                duration_seconds=1260,
-                max_speed_mph=49.5,
-                avg_mpg=33.1,
-                started_at="2026-12-23T15:05:00+00:00",
-                ended_at="2026-12-23T15:26:00+00:00",
-            ),
-            signal_strength=72,
-            last_updated=now,
-            raw_data={"source": "demo", "tick": tick},
-        )
-
-        return {
-            suv.vehicle_id: suv,
-            sedan.vehicle_id: sedan,
-        }

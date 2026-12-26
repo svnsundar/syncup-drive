@@ -1,4 +1,4 @@
-"""Tests for SyncUpDriveApiClient, SyncUpDriveAuthManager, and DemoVehicleClient."""
+"""Tests for SyncUpDriveApiClient and SyncUpDriveAuthManager."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import aiohttp
 import pytest
 
 from custom_components.syncup_drive.api import (
-    DemoVehicleClient,
     SyncUpDriveApiClient,
     SyncUpDriveAuthError,
     SyncUpDriveConnectionError,
@@ -204,29 +203,3 @@ class TestApiClient:
         client = SyncUpDriveApiClient(fake_session_cls([]), base_url="")
         with pytest.raises(SyncUpDriveConnectionError, match="No base_url"):
             asyncio.run(client.async_fetch_vehicles())
-
-
-class TestDemoVehicleClient:
-    def test_demo_returns_two_valid_vehicles(self) -> None:
-        client = DemoVehicleClient(simulate=True)
-        snap1 = client.fetch_vehicles()
-        snap2 = client.fetch_vehicles()
-        assert len(snap1) == 2
-        assert set(snap1.keys()) == {"demo_vehicle_1", "demo_vehicle_2"}
-
-        for v in snap1.values():
-            assert v.location is not None
-            assert v.location.latitude is not None
-            assert v.location.longitude is not None
-            assert v.fuel_level_pct is not None
-            assert v.battery_voltage is not None
-            assert v.last_trip is not None
-
-        # Simulation changes telemetry on subsequent polls
-        assert snap1["demo_vehicle_1"].fuel_level_pct != snap2["demo_vehicle_1"].fuel_level_pct
-
-        static_client = DemoVehicleClient(simulate=False)
-        a = static_client.fetch_vehicles()
-        b = static_client.fetch_vehicles()
-        assert a["demo_vehicle_1"].fuel_level_pct == b["demo_vehicle_1"].fuel_level_pct
-        assert a["demo_vehicle_1"].is_parked is True

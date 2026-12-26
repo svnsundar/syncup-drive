@@ -12,16 +12,12 @@ PLATFORMS: Final[list[str]] = [
     "binary_sensor",
 ]
 
-# Operating modes
+# Operating mode. The integration now has a single, self-guided mode that logs in
+# to T-Mobile ID, self-provisions its own device key, and polls the T-Life API.
+# (The former ``demo`` and ``webhook`` push modes were removed.)
 MODE_TLIFE_API: Final = "tlife_api"
-MODE_WEBHOOK: Final = "webhook"
-MODE_DEMO: Final = "demo"
 
-OPERATING_MODES: Final[list[str]] = [
-    MODE_DEMO,
-    MODE_WEBHOOK,
-    MODE_TLIFE_API,
-]
+OPERATING_MODES: Final[list[str]] = [MODE_TLIFE_API]
 
 # Authentication modes for tlife_api
 AUTH_NONE: Final = "none"
@@ -77,9 +73,6 @@ CONF_VERIFY_SSL: Final = "verify_ssl"
 CONF_ENDPOINT_PROFILE: Final = "endpoint_profile"
 CONF_ENDPOINT_PROFILE_PATH: Final = "endpoint_profile_path"
 
-CONF_WEBHOOK_ID: Final = "webhook_id"
-CONF_WEBHOOK_SECRET: Final = "webhook_secret"
-
 # T-Life PoP auth material (auth_mode == AUTH_TLIFE_POP)
 CONF_POP_PRIVATE_KEY: Final = "pop_private_key"
 CONF_SUBSCRIPTION_KEY: Final = "subscription_key"
@@ -91,7 +84,6 @@ CONF_DAT: Final = "dat"  # 8-day device-attestation token (ras/v3/token authoriz
 CONF_DH_PRIVATE_KEY: Final = "dh_private_key"  # MODP group-14 DH key (Device_PK)
 CONF_DAT_DEVICE_ID: Final = "dat_device_id"  # base64 urn:gsma:imei x-device-id handle
 
-CONF_DEMO_SIMULATE: Final = "demo_simulate"
 CONF_REDACT_COORDINATES: Final = "redact_coordinates"
 
 # Defaults
@@ -102,30 +94,22 @@ MAX_SCAN_INTERVAL: Final = 3600
 DEFAULT_HTTP_METHOD: Final = "GET"
 DEFAULT_REQUEST_TIMEOUT: Final = 15
 DEFAULT_VERIFY_SSL: Final = True
-DEFAULT_DEMO_SIMULATE: Final = True
 DEFAULT_REDACT_COORDINATES: Final = True
 
 HTTP_METHODS: Final[list[str]] = ["GET", "POST"]
 
 # Services
-SERVICE_UPDATE_VEHICLE_STATE: Final = "update_vehicle_state"
 SERVICE_REFRESH: Final = "refresh"
 
 # Storage
 STORAGE_VERSION: Final = 1
 STORAGE_KEY_PREFIX: Final = f"{DOMAIN}.state"
 
-# Webhook headers/params
-WEBHOOK_SECRET_HEADER: Final = "X-Webhook-Secret"
-WEBHOOK_SECRET_QUERY: Final = "secret"
-
 # Diagnostics redaction keys
 TO_REDACT_CONFIG: Final[set[str]] = {
     CONF_TOKEN,
     CONF_REFRESH_TOKEN,
     CONF_CLIENT_SECRET,
-    CONF_WEBHOOK_SECRET,
-    CONF_WEBHOOK_ID,
     CONF_HEADERS,
     CONF_POP_PRIVATE_KEY,
     CONF_SUBSCRIPTION_KEY,
@@ -156,7 +140,6 @@ TO_REDACT_DATA: Final[set[str]] = {
     "cookie",
     "set-cookie",
     "x-api-key",
-    "x-webhook-secret",
     "password",
     "secret",
 }

@@ -9,7 +9,7 @@ from homeassistant.components.device_tracker import SourceType
 from homeassistant.config_entries import ConfigEntry
 
 from custom_components.syncup_drive import binary_sensor, device_tracker, sensor
-from custom_components.syncup_drive.const import DOMAIN, MODE_WEBHOOK
+from custom_components.syncup_drive.const import DOMAIN, MODE_TLIFE_API
 from custom_components.syncup_drive.coordinator import SyncUpDriveCoordinator
 from custom_components.syncup_drive.entity import parse_iso_datetime, safe_float, safe_int
 from custom_components.syncup_drive.models import (
@@ -21,8 +21,8 @@ from custom_components.syncup_drive.models import (
 
 
 def _setup_coord(hass, initial: dict[str, VehicleState]):
-    entry = ConfigEntry(entry_id="ent_1", domain=DOMAIN, data={"mode": MODE_WEBHOOK})
-    coord = SyncUpDriveCoordinator(hass, entry, mode=MODE_WEBHOOK)
+    entry = ConfigEntry(entry_id="ent_1", domain=DOMAIN, data={"mode": MODE_TLIFE_API})
+    coord = SyncUpDriveCoordinator(hass, entry, mode=MODE_TLIFE_API)
     coord.data = dict(initial)
     entry.runtime_data = coord
     return entry, coord

@@ -301,6 +301,159 @@ async def async_mint_id_token(
     )
 
 
+class RasLoginError(Exception):
+    """Raised when a ras/v3/token password login is rejected (bad credentials)."""
+
+
+def build_password_login_body(
+    username: str,
+    password: str,
+    *,
+    client_id: str = "TWorld",
+    scope: str = DEFAULT_SCOPE,
+    device: dict[str, Any] | None = None,
+    trans_id: str | None = None,
+) -> dict[str, Any]:
+    """Assemble the first ``ras/v3/token`` body (username + password login).
+
+    Mirrors the captured T-Life password-login body. ``username`` is the account
+    phone number or email; the response returns the canonical ``user_id`` (a
+    ``U-…`` GUID) to use for later refreshes.
+    """
+    return {
+        "client_id": client_id,
+        "password": password,
+        "user_id": username,
+        "login_hint": username,
+        "platform": "android",
+        "trans_id": trans_id or str(uuid.uuid4()),
+        "isDeviceBioRegistered": "false",
+        "isPushNotificationsEnabled": "false",
+        "keep_me_logged_in": False,
+        "isDeviceBioEnrolled": "false",
+        "isDeviceBioCapable": "false",
+        "web_session": True,
+        "device": device or {},
+        "response_selection": "id_token.direct",
+        "scope": scope,
+        "access_type": "offline",
+        "response_type": "code",
+        "approval_prompt": "auto",
+        "redirect_uri": "https://localhost",
+        "state": "false",
+        "display": "sdk",
+        "re_auth": "auto",
+        "isLinkALineFlow": "false",
+    }
+
+
+def _needs_2fa(payload: Any) -> bool:
+    """True when a ras response asks for a second factor (validate_2nd_factor)."""
+    if not isinstance(payload, dict):
+        return False
+    actions = payload.get("actions")
+    if isinstance(actions, list):
+        for item in actions:
+            if isinstance(item, dict) and item.get("action") == "validate_2nd_factor":
+                return True
+    return bool(payload.get("web_view_url"))
+
+
+@dataclass
+class RasLoginResult:
+    """Outcome of the first (password) ras/v3/token call.
+
+    Either ``id_token`` is set (no second factor needed) or ``needs_mfa`` is True and
+    ``web_view_url`` points at the T-Mobile verification page the user must complete
+    before the ``sso_session_id`` can be exchanged for tokens.
+    """
+
+    id_token: str | None
+    sso_session_id: str | None
+    user_id: str | None
+    web_view_url: str | None
+    needs_mfa: bool
+    expires_at: float | None
+    raw: dict[str, Any]
+
+
+async def async_ras_login(
+    session: Any,
+    dat_base_url: str,
+    *,
+    username: str,
+    password: str,
+    dat: str,
+    device_id_b64: str,
+    rsa_private_key: Any,
+    device_meta: dict[str, Any] | None = None,
+    scope: str = DEFAULT_SCOPE,
+    client_id: str = "TWorld",
+    timeout: float = 15.0,
+) -> RasLoginResult:
+    """Do the first ``ras/v3/token`` call with username + password.
+
+    Presents ``dat`` as the bearer and signs a DatPop over the exact body. Returns
+    either an id_token (no MFA) or an MFA challenge (``needs_mfa`` + ``web_view_url``
+    + the pending ``sso_session_id``). Raises :class:`RasLoginError` when the server
+    rejects the credentials. Not live-verified end-to-end (needs real creds + MFA).
+    """
+    import aiohttp
+
+    from .tlife_dat import DEFAULT_DEVICE_META
+
+    trans_id = str(uuid.uuid4())
+    device = dict(DEFAULT_DEVICE_META)
+    if device_meta:
+        device.update(device_meta)
+    device["deviceId"] = device_id_b64
+
+    body_obj = build_password_login_body(
+        username, password, client_id=client_id, scope=scope,
+        device=device, trans_id=trans_id,
+    )
+    body_str = json.dumps(body_obj, separators=(",", ":"))
+
+    headers = _ras_headers(device_id_b64, dat, trans_id=trans_id)
+    headers["x-authorization"] = build_dat_pop(rsa_private_key, headers, body_str)
+
+    url = dat_base_url.rstrip("/") + "/" + RAS_TOKEN_PATH
+    try:
+        async with session.post(
+            url,
+            data=body_str,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as response:
+            status = response.status
+            payload = await response.json(content_type=None)
+    except TimeoutError as err:
+        raise RuntimeError("Timed out during ras/v3/token password login") from err
+
+    id_token = extract_id_token(payload)
+    needs_mfa = id_token is None and _needs_2fa(payload)
+    sso = extract_sso_session(payload)
+    user_id = payload.get("user_id") if isinstance(payload, dict) else None
+
+    if status != 200 or (id_token is None and not needs_mfa):
+        detail = ""
+        if isinstance(payload, dict):
+            detail = str(payload.get("error_description") or payload.get("error") or "")
+        raise RasLoginError(
+            f"T-Mobile ID login rejected (HTTP {status})" + (f": {detail}" if detail else "")
+        )
+
+    return RasLoginResult(
+        id_token=id_token,
+        sso_session_id=sso,
+        user_id=user_id,
+        web_view_url=payload.get("web_view_url") if isinstance(payload, dict) else None,
+        needs_mfa=needs_mfa,
+        expires_at=decode_jwt_exp(id_token),
+        raw=payload if isinstance(payload, dict) else {},
+    )
+
+
 async def refresh_via_sso(
     session: Any,
     dat_base_url: str,

@@ -65,8 +65,9 @@ class TestMetadataAndTranslations:
         reqs = manifest["requirements"]
         assert any(r.lower().startswith("pyjwt") for r in reqs)
         assert any(r.lower().startswith("cryptography") for r in reqs)
-        assert "http" in manifest["dependencies"]
-        assert "webhook" in manifest["dependencies"]
+        # Single cloud-polling mode now: no webhook/http push dependency.
+        assert isinstance(manifest["dependencies"], list)
+        assert "webhook" not in manifest["dependencies"]
 
     def test_strings_and_en_translations_match(self) -> None:
         strings = json.loads((INTEGRATION_DIR / "strings.json").read_text(encoding="utf-8"))
@@ -82,11 +83,8 @@ class TestMetadataAndTranslations:
         assert hacs["render_readme"] is True
         assert hacs["homeassistant"] == "2024.12.0"
 
-    def test_services_yaml_and_blueprint_yaml_valid(self) -> None:
+    def test_services_yaml_valid(self) -> None:
         _validate_yaml_file(INTEGRATION_DIR / "services.yaml")
-        _validate_yaml_file(
-            REPO_ROOT / "blueprints" / "automation" / "tlife_notification_to_syncup.yaml"
-        )
 
     def test_no_fabricated_tmobile_api_endpoints_in_production_code(self) -> None:
         forbidden_patterns = [
@@ -98,7 +96,6 @@ class TestMetadataAndTranslations:
         ]
         targets = [
             *INTEGRATION_DIR.glob("*.py"),
-            REPO_ROOT / "tools" / "tlife_bridge.py",
             REPO_ROOT / "tools" / "sample_endpoint_profile.json",
             REPO_ROOT / "tools" / "har_to_adapter.py",
         ]
