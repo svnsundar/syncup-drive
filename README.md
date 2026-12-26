@@ -25,8 +25,12 @@ T-Mobile asks, and that's it. Under the hood Home Assistant:
    DAT is `cnf`-bound to *Home Assistant's own* key. No phone, no Frida — this crypto
    was reverse-engineered and proven live (see
    [`docs/TLIFE_SELFPROVISION_HANDOFF.md`](docs/TLIFE_SELFPROVISION_HANDOFF.md)).
-3. **Signs you in** via `ras/v3/token`. If T-Mobile requires a second factor, the flow
-   shows you a verification link; complete it and press Submit.
+3. **Signs you in** via `ras/v3/token`. If T-Mobile requires verification (SMS code,
+   push, biometric), the flow gives you a sign-in link to open in any browser — that
+   verification can't run inside Home Assistant (NokNok/Akamai webview). After signing
+   in, the browser lands on a `https://localhost?…` address (it won't load; just copy
+   the URL from the address bar) that carries a verified session; you paste it back and
+   HA exchanges it — with its own DAT — for the key-bound API token.
 4. **Mints the 1-hour API id_token** (`id_tokens[0].id_token.direct`, `cnf`-bound) used
    as the SyncUP API `authorization`, and signs a per-request PoP (`x-authorization`).
 

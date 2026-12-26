@@ -8,6 +8,8 @@ the stored entry data — not the network.
 from __future__ import annotations
 
 import asyncio
+import json
+import urllib.parse
 from types import SimpleNamespace
 
 from homeassistant.config_entries import ConfigEntry
@@ -15,9 +17,11 @@ from homeassistant.config_entries import ConfigEntry
 from custom_components.syncup_drive import config_flow as cf
 from custom_components.syncup_drive.config_flow import (
     CONF_PASSWORD,
+    CONF_REDIRECT_URL,
     CONF_USERNAME,
     SyncUpDriveConfigFlow,
     SyncUpDriveOptionsFlow,
+    _extract_session_from_redirect,
 )
 from custom_components.syncup_drive.const import (
     AUTH_TLIFE_POP,
@@ -47,6 +51,30 @@ def _make_flow(hass) -> SyncUpDriveConfigFlow:
     flow = SyncUpDriveConfigFlow()
     flow.hass = hass
     return flow
+
+
+def _redirect_url(*, sso: str, user_id: str) -> str:
+    """Build a browser-login redirect like T-Mobile returns to https://localhost."""
+    payload = json.dumps(
+        {"access_token": "<at>", "sso_session_id": sso, "user_id": user_id}
+    )
+    return f"https://localhost?access_token={urllib.parse.quote(payload)}&state=false"
+
+
+def test_extract_session_from_redirect():
+    url = _redirect_url(sso="SSO123", user_id="uid:U-905")
+    assert _extract_session_from_redirect(url) == ("SSO123", "U-905")
+    # Accepts the bare query string and the raw JSON too.
+    assert _extract_session_from_redirect(url.split("?", 1)[1]) == ("SSO123", "U-905")
+    assert _extract_session_from_redirect(
+        json.dumps({"sso_session_id": "S", "user_id": "U-1"})
+    ) == ("S", "U-1")
+    # Rejects junk / missing fields.
+    assert _extract_session_from_redirect("https://example.com/x") is None
+    assert _extract_session_from_redirect("") is None
+    assert _extract_session_from_redirect(
+        json.dumps({"access_token": "x"})
+    ) is None
 
 
 def _patch_provision(monkeypatch) -> None:
@@ -157,17 +185,24 @@ class TestConfigFlow:
         assert mfa["step_id"] == "mfa"
         assert mfa["description_placeholders"]["verify_url"] == "https://verify.example/mfa"
 
+        captured: dict = {}
+
         async def _fake_mint(session, base, **kwargs):
+            captured.update(kwargs)
             return IdTokenResult(
                 id_token="id-tok-2", sso_session_id="rolled", expires_at=9999999999.0
             )
 
         monkeypatch.setattr(cf, "async_mint_id_token", _fake_mint)
-        done = asyncio.run(flow.async_step_mfa({"confirm": True}))
+        redirect = _redirect_url(sso="verified-sso", user_id="uid:U-99")
+        done = asyncio.run(flow.async_step_mfa({CONF_REDIRECT_URL: redirect}))
         assert done["type"] == "create_entry"
         assert done["data"][CONF_TOKEN] == "id-tok-2"
         assert done["data"][CONF_SSO_SESSION_ID] == "rolled"
-        assert done["data"][CONF_USER_ID] == "U-2"
+        # The verified identity from the pasted redirect is used (uid: stripped).
+        assert done["data"][CONF_USER_ID] == "U-99"
+        assert captured["sso_session_id"] == "verified-sso"
+        assert captured["user_id"] == "U-99"
 
     def test_mfa_incomplete_reshows(self, hass, monkeypatch) -> None:
         _patch_provision(monkeypatch)
@@ -190,10 +225,34 @@ class TestConfigFlow:
             raise RuntimeError("still pending")
 
         monkeypatch.setattr(cf, "async_mint_id_token", _mint_fail)
-        res = asyncio.run(flow.async_step_mfa({"confirm": True}))
+        res = asyncio.run(
+            flow.async_step_mfa({CONF_REDIRECT_URL: _redirect_url(sso="s", user_id="U-3")})
+        )
         assert res["type"] == "form"
         assert res["step_id"] == "mfa"
         assert res["errors"]["base"] == "mfa_incomplete"
+
+    def test_mfa_rejects_unparseable_redirect(self, hass, monkeypatch) -> None:
+        _patch_provision(monkeypatch)
+        _patch_login(
+            monkeypatch,
+            RasLoginResult(
+                id_token=None,
+                sso_session_id="pending-sso",
+                user_id="U-4",
+                web_view_url="https://verify.example/mfa",
+                needs_mfa=True,
+                expires_at=None,
+                raw={},
+            ),
+        )
+        flow = _make_flow(hass)
+        asyncio.run(flow.async_step_user({CONF_USERNAME: "u", CONF_PASSWORD: "pw"}))
+        res = asyncio.run(
+            flow.async_step_mfa({CONF_REDIRECT_URL: "https://example.com/not-the-url"})
+        )
+        assert res["type"] == "form"
+        assert res["errors"]["base"] == "invalid_redirect"
 
     def test_reauth_reuses_keys_and_updates_entry(self, hass, monkeypatch) -> None:
         # Existing entry with stored device keys.
