@@ -55,8 +55,9 @@ See [`docs/TLIFE_RECON_FINDINGS.md`](docs/TLIFE_RECON_FINDINGS.md) for the full 
 2. Unzip into `config/custom_components/syncup_drive/` (so `manifest.json` sits at that path).
 3. Restart Home Assistant, then add the integration as in step 5 above.
 
-> Each merge to `main` that bumps the manifest version automatically publishes a new
-> tagged release (see [`.github/workflows/release.yml`](.github/workflows/release.yml)).
+> Each merge to `main` automatically publishes a new tagged release, bumping the patch
+> version. For a minor or major release, set `version` in the integration's `manifest.json`
+> in your PR (see [`.github/workflows/release.yml`](.github/workflows/release.yml)).
 
 ### Try it with zero setup
 

@@ -1,7 +1,10 @@
 name: Release
 
-# Cuts a versioned GitHub release whenever the integration's manifest version
-# gains a new value on main (i.e. when a PR that bumped the version is merged).
+# Cuts a versioned GitHub release on every merge to main. If the merge already
+# bumped the manifest version, that version is released as is; otherwise the
+# patch number is bumped here and committed to main, so the tagged manifest
+# always matches the tag. (Pushes made with GITHUB_TOKEN don't trigger workflows,
+# so the bump commit can't loop.)
 # HACS installs from these tags; the attached zip also supports manual install.
 
 on:
@@ -12,48 +15,73 @@ on:
 permissions:
   contents: write
 
+# One release at a time, so two quick merges can't pick the same version.
+concurrency:
+  group: release
+
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          # The tip of main, not the triggering commit: a queued or re-run job
+          # must see any version bump that an earlier run pushed.
+          ref: main
           fetch-depth: 0
 
-      - name: Read manifest version
+      - name: Pick the version, bumping the manifest if it is already released
         id: version
+        env:
+          MANIFEST: custom_components/syncup_drive/manifest.json
         run: |
-          version="$(jq -r '.version' custom_components/syncup_drive/manifest.json)"
-          if [ -z "$version" ] || [ "$version" = "null" ]; then
-            echo "::error::manifest.json has no version"; exit 1
+          current="$(jq -r '.version' "$MANIFEST")"
+          if ! [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::manifest.json version '$current' is not X.Y.Z"; exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          tag_exists() { git rev-parse -q --verify "refs/tags/v$1" >/dev/null; }
 
-      - name: Check whether the tag already exists
-        id: tag
-        run: |
-          if git rev-parse "refs/tags/${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Tag ${{ steps.version.outputs.tag }} already exists — skipping release."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          if tag_exists "$current" &&
+             [ "$(git rev-parse "v$current^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            echo "main is already released as v$current; nothing to do."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          version="$current"
+          while tag_exists "$version"; do
+            version="${version%.*}.$(( ${version##*.} + 1 ))"
+          done
+
+          if [ "$version" != "$current" ]; then
+            sed -i -E "s/(\"version\": *\")[^\"]*/\1$version/" "$MANIFEST"
+            [ "$(jq -r '.version' "$MANIFEST")" = "$version" ]
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore: release v$version" -- "$MANIFEST"
+            git push origin HEAD:main
+          fi
+
+          {
+            echo "release=true"
+            echo "tag=v$version"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build integration zip (HACS content root)
-        if: steps.tag.outputs.exists == 'false'
+        if: steps.version.outputs.release == 'true'
         run: |
           cd custom_components/syncup_drive
           zip -r "$GITHUB_WORKSPACE/syncup_drive.zip" . \
             -x '*.pyc' -x '*/__pycache__/*' -x '__pycache__/*'
 
       - name: Create release
-        if: steps.tag.outputs.exists == 'false'
+        if: steps.version.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ steps.version.outputs.tag }}" \
             --title "${{ steps.version.outputs.tag }}" \
             --generate-notes \
-            --target "${{ github.sha }}" \
+            --target "${{ steps.version.outputs.sha }}" \
             syncup_drive.zip
