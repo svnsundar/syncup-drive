@@ -21,6 +21,7 @@ from custom_components.syncup_drive.config_flow import (
     CONF_USERNAME,
     SyncUpDriveConfigFlow,
     SyncUpDriveOptionsFlow,
+    _encode_signin_url,
     _extract_session_from_redirect,
 )
 from custom_components.syncup_drive.const import (
@@ -59,6 +60,20 @@ def _redirect_url(*, sso: str, user_id: str) -> str:
         {"access_token": "<at>", "sso_session_id": sso, "user_id": user_id}
     )
     return f"https://localhost?access_token={urllib.parse.quote(payload)}&state=false"
+
+
+def test_encode_signin_url_percent_encodes_spaces():
+    raw = (
+        "https://account.t-mobile.com/ams/v1/token?redirect_uri=https://localhost"
+        "&scope=TMO_ID_profile extended_lines openid&client_id=TWorld"
+    )
+    enc = _encode_signin_url(raw)
+    assert " " not in enc
+    assert "scope=TMO_ID_profile%20extended_lines%20openid" in enc
+    # The rest of the URL is left exactly as T-Mobile returned it.
+    assert enc.startswith("https://account.t-mobile.com/ams/v1/token?redirect_uri=https://localhost")
+    assert enc.endswith("&client_id=TWorld")
+    assert _encode_signin_url("") == ""
 
 
 def test_extract_session_from_redirect():
@@ -171,7 +186,7 @@ class TestConfigFlow:
                 id_token=None,
                 sso_session_id="pending-sso",
                 user_id="U-2",
-                web_view_url="https://verify.example/mfa",
+                web_view_url="https://verify.example/mfa?scope=a b c",
                 needs_mfa=True,
                 expires_at=None,
                 raw={},
@@ -183,7 +198,10 @@ class TestConfigFlow:
         )
         assert mfa["type"] == "form"
         assert mfa["step_id"] == "mfa"
-        assert mfa["description_placeholders"]["verify_url"] == "https://verify.example/mfa"
+        # The sign-in URL shown to the user has its scope spaces percent-encoded.
+        assert mfa["description_placeholders"]["verify_url"] == (
+            "https://verify.example/mfa?scope=a%20b%20c"
+        )
 
         captured: dict = {}
 
