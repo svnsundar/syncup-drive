@@ -54,7 +54,10 @@
           "token_url": "OAuth2 token endpoint URL",
           "client_id": "OAuth2 client ID (optional)",
           "client_secret": "OAuth2 client secret (optional)",
-          "token_scope": "OAuth2 scope (optional)"
+          "token_scope": "OAuth2 scope (optional)",
+          "originator_token": "T-Life originator token (x-auth-originator; optional, defaults to access token)",
+          "subscription_key": "T-Life subscription key (x-subscription-key; optional)",
+          "pop_private_key": "Device PoP private key (PEM; leave blank to generate a new key)"
         }
       },
       "reauth_confirm": {

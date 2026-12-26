@@ -80,6 +80,11 @@ CONF_ENDPOINT_PROFILE_PATH: Final = "endpoint_profile_path"
 CONF_WEBHOOK_ID: Final = "webhook_id"
 CONF_WEBHOOK_SECRET: Final = "webhook_secret"
 
+# T-Life PoP auth material (auth_mode == AUTH_TLIFE_POP)
+CONF_POP_PRIVATE_KEY: Final = "pop_private_key"
+CONF_SUBSCRIPTION_KEY: Final = "subscription_key"
+CONF_ORIGINATOR_TOKEN: Final = "originator_token"
+
 CONF_DEMO_SIMULATE: Final = "demo_simulate"
 CONF_REDACT_COORDINATES: Final = "redact_coordinates"
 
@@ -116,6 +121,9 @@ TO_REDACT_CONFIG: Final[set[str]] = {
     CONF_WEBHOOK_SECRET,
     CONF_WEBHOOK_ID,
     CONF_HEADERS,
+    CONF_POP_PRIVATE_KEY,
+    CONF_SUBSCRIPTION_KEY,
+    CONF_ORIGINATOR_TOKEN,
     "access_token",
     "authorization",
     "x-api-key",

@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 import hmac
 import json
 import logging
+from datetime import timedelta
 from typing import Any
 
-from aiohttp import web
 import voluptuous as vol
-
+from aiohttp import web
 from homeassistant.components import webhook
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -27,6 +26,7 @@ from .api import (
 from .auth import AuthConfig, SyncUpDriveAuthManager
 from .const import (
     AUTH_NONE,
+    AUTH_TLIFE_POP,
     CONF_AUTH_MODE,
     CONF_BASE_URL,
     CONF_CLIENT_ID,
@@ -37,9 +37,12 @@ from .const import (
     CONF_HEADERS,
     CONF_HTTP_METHOD,
     CONF_MODE,
+    CONF_ORIGINATOR_TOKEN,
+    CONF_POP_PRIVATE_KEY,
     CONF_REFRESH_TOKEN,
     CONF_REQUEST_TIMEOUT,
     CONF_SCAN_INTERVAL,
+    CONF_SUBSCRIPTION_KEY,
     CONF_TOKEN,
     CONF_TOKEN_SCOPE,
     CONF_TOKEN_URL,
@@ -61,6 +64,8 @@ from .const import (
     SERVICE_UPDATE_VEHICLE_STATE,
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
+    TLIFE_BASE_URL,
+    TLIFE_EP_DASHBOARD,
     WEBHOOK_SECRET_HEADER,
     WEBHOOK_SECRET_QUERY,
 )
@@ -387,6 +392,15 @@ async def async_setup_entry(
             ),
             token_url=str(_get_setting(entry, CONF_TOKEN_URL, "") or "").strip() or None,
             scope=str(_get_setting(entry, CONF_TOKEN_SCOPE, "") or "").strip() or None,
+            pop_private_key_pem=(
+                str(_get_setting(entry, CONF_POP_PRIVATE_KEY, "") or "").strip() or None
+            ),
+            originator_token=(
+                str(_get_setting(entry, CONF_ORIGINATOR_TOKEN, "") or "").strip() or None
+            ),
+            subscription_key=(
+                str(_get_setting(entry, CONF_SUBSCRIPTION_KEY, "") or "").strip() or None
+            ),
         )
         auth_manager = SyncUpDriveAuthManager(
             auth_config,
@@ -395,18 +409,31 @@ async def async_setup_entry(
             verify_ssl=verify_ssl,
         )
         session = async_get_clientsession(hass, verify_ssl=verify_ssl)
-        api_client = SyncUpDriveApiClient(
-            session,
-            base_url=base_url,
-            vehicles_endpoint=vehicles_endpoint,
-            auth_manager=auth_manager,
-            headers=headers,
-            endpoint_profile=endpoint_profile,
-            http_method=http_method,
-            timeout=timeout,
-            verify_ssl=verify_ssl,
-        )
-        coordinator._api_client = api_client  # noqa: SLF001
+        if auth_config.mode == AUTH_TLIFE_POP:
+            from .tlife import TLifeApiClient
+
+            api_client = TLifeApiClient(
+                session,
+                auth_manager,
+                base_url=base_url or TLIFE_BASE_URL,
+                dashboard_endpoint=vehicles_endpoint or TLIFE_EP_DASHBOARD,
+                static_headers=headers,
+                timeout=timeout,
+                verify_ssl=verify_ssl,
+            )
+        else:
+            api_client = SyncUpDriveApiClient(
+                session,
+                base_url=base_url,
+                vehicles_endpoint=vehicles_endpoint,
+                auth_manager=auth_manager,
+                headers=headers,
+                endpoint_profile=endpoint_profile,
+                http_method=http_method,
+                timeout=timeout,
+                verify_ssl=verify_ssl,
+            )
+        coordinator._api_client = api_client
         await coordinator.async_config_entry_first_refresh()
 
     else:
