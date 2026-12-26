@@ -25,9 +25,12 @@ except ImportError:  # pragma: no cover - allows standalone unit tests without a
     aiohttp = None  # type: ignore[assignment]
 
 TokenUpdateCallback = Callable[[str | None, str | None], Awaitable[None]]
+AuthPersistCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
-# Refresh OAuth2 tokens slightly before expiry to avoid race conditions.
+# Refresh OAuth2 / id_tokens slightly before expiry to avoid race conditions.
 EXPIRY_SKEW_SECONDS = 60.0
+# Renew the 8-day DAT this long before it lapses (headless, no user action).
+DAT_RENEW_SKEW_SECONDS = 12 * 3600.0
 
 
 @dataclass
@@ -55,6 +58,20 @@ class AuthConfig:
     # Optional override of the signed-field order; defaults to pop.DEFAULT_EHTS_FIELDS.
     pop_ehts_fields: list[str] | None = None
 
+    # --- Headless self-provisioning / refresh material (AUTH_TLIFE_POP) ---
+    # With these present the manager mints its own credentials end-to-end: it
+    # self-provisions an 8-day DAT (cnf-bound to ``pop_private_key_pem``) from the
+    # MODP group-14 DH key below, then exchanges the user-seeded ``sso_session_id``
+    # for the 1-hour id_token used as the API ``authorization``. All refreshes are
+    # headless; only the initial ``sso_session_id`` + ``user_id`` come from a
+    # user-completed T-Mobile ID login.
+    dat: str | None = None
+    dh_private_key_pem: str | None = None
+    sso_session_id: str | None = None
+    user_id: str | None = None
+    dat_device_id: str | None = None
+    dat_base_url: str | None = None
+
 
 class SyncUpDriveAuthManager:
     """Manage auth headers and optional OAuth2 token refresh."""
@@ -64,12 +81,14 @@ class SyncUpDriveAuthManager:
         config: AuthConfig,
         *,
         on_token_update: TokenUpdateCallback | None = None,
+        on_auth_persist: AuthPersistCallback | None = None,
         timeout: float = DEFAULT_REQUEST_TIMEOUT,
         verify_ssl: bool = True,
     ) -> None:
         """Initialize the auth manager."""
         self._config = config
         self._on_token_update = on_token_update
+        self._on_auth_persist = on_auth_persist
         self._timeout = timeout
         self._verify_ssl = verify_ssl
         self._refresh_lock = asyncio.Lock()
@@ -185,18 +204,127 @@ class SyncUpDriveAuthManager:
         if self._config.mode == AUTH_TLIFE_POP:
             from .api import SyncUpDriveAuthError
 
+            if self._config.token and not self.is_expired:
+                return self._config.token
+            # Headless path: mint/renew the id_token ourselves from the stored DAT +
+            # sso_session (self-provisioning a new DAT first if it is near expiry).
+            if self._can_self_refresh:
+                return await self._async_refresh_tlife_pop(session)
             if not self._config.token:
                 raise SyncUpDriveAuthError("T-Life PoP auth requires an access token")
             if self.is_expired:
                 raise SyncUpDriveAuthError(
-                    "T-Life access token has expired; re-authenticate to supply a fresh "
-                    "token (and sso_session) from a current session"
+                    "T-Life id_token has expired and no self-provisioning material "
+                    "(sso_session_id/user_id/device keys) is configured; re-authenticate "
+                    "to supply a fresh sso_session from a current login"
                 )
             return self._config.token
 
         from .api import SyncUpDriveAuthError
 
         raise SyncUpDriveAuthError(f"Unsupported auth mode: {self._config.mode}")
+
+    @property
+    def _can_self_refresh(self) -> bool:
+        """True when enough material is stored to mint id_tokens headlessly."""
+        c = self._config
+        return bool(
+            c.mode == AUTH_TLIFE_POP
+            and c.sso_session_id
+            and c.user_id
+            and c.pop_private_key_pem
+            and c.dh_private_key_pem
+            and c.dat_base_url
+        )
+
+    async def _async_refresh_tlife_pop(self, session: Any) -> str:
+        """Self-provision/renew the DAT as needed, then mint a fresh 1-hour id_token."""
+        from .api import SyncUpDriveAuthError
+        from .tlife_auth import async_mint_id_token, token_seconds_remaining
+        from .tlife_dat import (
+            DatProvisionError,
+            DeviceKeyMaterial,
+            self_provision_dat,
+        )
+
+        async with self._refresh_lock:
+            if self._config.token and not self.is_expired:
+                return self._config.token
+
+            base_url = str(self._config.dat_base_url)
+            try:
+                key_material = DeviceKeyMaterial.from_pems(
+                    self._config.pop_private_key_pem,  # type: ignore[arg-type]
+                    self._config.dh_private_key_pem,  # type: ignore[arg-type]
+                )
+            except DatProvisionError as err:
+                raise SyncUpDriveAuthError(
+                    f"Stored device key material is unusable: {err}"
+                ) from err
+
+            # 1. Ensure a live DAT (self-provision when missing / near expiry).
+            dat = self._config.dat
+            dat_remaining = token_seconds_remaining(dat) if dat else None
+            persisted: dict[str, Any] = {}
+            if not dat or (
+                dat_remaining is not None and dat_remaining < DAT_RENEW_SKEW_SECONDS
+            ):
+                try:
+                    result = await self_provision_dat(
+                        session,
+                        base_url,
+                        key_material,
+                        device_id_b64=self._config.dat_device_id,
+                    )
+                except DatProvisionError as err:
+                    raise SyncUpDriveAuthError(
+                        f"DAT self-provisioning failed: {err}"
+                    ) from err
+                dat = result.dat
+                self._config.dat = dat
+                self._config.dat_device_id = result.device_id_b64
+                persisted["dat"] = dat
+                persisted["dat_device_id"] = result.device_id_b64
+
+            # 2. Mint a fresh 1-hour id_token from the sso_session.
+            try:
+                minted = await async_mint_id_token(
+                    session,
+                    base_url,
+                    dat=str(dat),
+                    device_id_b64=str(self._config.dat_device_id),
+                    user_id=str(self._config.user_id),
+                    sso_session_id=str(self._config.sso_session_id),
+                    rsa_private_key=key_material.rsa_private,
+                )
+            except (RuntimeError, ValueError) as err:
+                raise SyncUpDriveAuthError(
+                    f"id_token refresh via ras/v3/token failed: {err}"
+                ) from err
+
+            self._config.token = minted.id_token
+            self._config.originator_token = minted.id_token
+            self._config.sso_session_id = minted.sso_session_id
+            self._config.expires_at = minted.expires_at
+            self._pop_signer = None  # rebuilt lazily (key unchanged, but be safe)
+            persisted.update(
+                {
+                    "token": minted.id_token,
+                    "originator_token": minted.id_token,
+                    "sso_session_id": minted.sso_session_id,
+                }
+            )
+            await self._persist_auth(persisted)
+            return self._config.token
+
+    async def _persist_auth(self, fields: dict[str, Any]) -> None:
+        """Persist refreshed auth material via the configured callbacks."""
+        if not fields:
+            return
+        if self._on_auth_persist is not None:
+            await self._on_auth_persist(fields)
+        elif self._on_token_update is not None and "token" in fields:
+            await self._on_token_update(fields.get("token"), None)
 
     async def async_refresh_token(self, session: Any) -> str:
         """Refresh the OAuth2 access token using the configured token_url."""

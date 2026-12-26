@@ -1,13 +1,18 @@
-"""T-Life PoP (proof-of-possession) signing and DAT device-key registration.
+"""T-Life PoP (proof-of-possession) request signing for the SyncUP API.
 
 Reverse-engineered from T-Life (``com.tmobile.tuesdays`` 12.6.1). The live API
 (``t-life.t-mobile.com`` under ``syncup/v3/auth/*``) requires, on every request:
 
-* a long-lived RS256 access token in the ``authorization`` header (duplicated in
+* the 1-hour ``cnf``-bound id_token in the ``authorization`` header (duplicated in
   ``x-auth-originator``), plus an ``x-subscription-key`` gateway key, and
 * a short-lived **per-request** PoP JWT in the ``x-authorization`` header, signed
-  with an RSA device key that was registered via
-  ``brass.account.t-mobile.com/dat/v2/initRegistration``.
+  with the RSA device key whose public half is bound into the token's ``cnf``
+  claim.
+
+Device-key **registration / self-provisioning** (minting the ``cnf``-bound DAT with
+a locally generated key, where ``Device_PK`` is a Diffie-Hellman public value — not
+this RSA key) lives in :mod:`.tlife_dat`; the ``ras/v3/token`` id_token mint lives
+in :mod:`.tlife_auth`. This module is only the per-request API PoP signer.
 
 The PoP JWT uses header ``{"typ": "JWT", "alg": "RS256", "hash": "Base64"}`` and
 claims ``iat``, ``exp``, ``ehts``, ``edts`` where::
@@ -41,11 +46,6 @@ except ImportError:  # pragma: no cover
     _pyjwt = None  # type: ignore[assignment]
     serialization = None  # type: ignore[assignment]
     rsa = None  # type: ignore[assignment]
-
-try:  # aiohttp only needed for the live registration coroutine
-    import aiohttp
-except ImportError:  # pragma: no cover
-    aiohttp = None  # type: ignore[assignment]
 
 # Default ``ehts`` field order as observed in T-Life 12.6.1 GET requests. The last
 # two entries are synthetic. Callers may pass a different order to match the exact
@@ -119,21 +119,6 @@ def compute_edts(ehts_fields: list[str], values: dict[str, str]) -> str:
     return b64url(hashlib.sha256(joined.encode("utf-8")).digest())
 
 
-def rsa_public_modulus_b64(private_key: Any) -> str:
-    """Return the ``Device_PK`` value: the raw RSA modulus, big-endian, base64.
-
-    T-Life serialises the device public key as the bare 256-byte modulus of a
-    2048-bit RSA key (public exponent is assumed to be 65537 server-side), base64
-    with standard padding — not DER/PEM. Confirmed accepted by
-    ``dat/v2/initRegistration``.
-    """
-    _require_crypto()
-    numbers = private_key.public_key().public_numbers()
-    size = (private_key.key_size + 7) // 8
-    modulus = numbers.n.to_bytes(size, "big")
-    return base64.b64encode(modulus).decode("ascii")
-
-
 def generate_device_key(key_size: int = 2048) -> Any:
     """Generate a fresh RSA private key for device registration / PoP signing."""
     _require_crypto()
@@ -179,10 +164,17 @@ class PopSigner:
         """Construct with a freshly generated device key."""
         return cls(generate_device_key())
 
-    @property
-    def device_pk(self) -> str:
-        """The ``Device_PK`` registration value for this key."""
-        return rsa_public_modulus_b64(self._key)
+    def public_pem(self) -> str:
+        """Return the RSA PoP public key as PEM (``SubjectPublicKeyInfo``).
+
+        This is the key whose public half is embedded during DAT self-provisioning
+        and echoed back in the DAT's ``cnf`` claim (see :mod:`.tlife_dat`).
+        """
+        _require_crypto()
+        return self._key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii")
 
     def private_pem(self) -> str:
         """Export the private key as PEM (for persisting in HA storage)."""
@@ -231,86 +223,3 @@ class PopSigner:
             algorithm="RS256",
             headers={"typ": "JWT", "hash": "Base64"},
         )
-
-
-# --- DAT device-key registration ------------------------------------------------
-
-# Default device metadata sent with a DAT registration. These are generic,
-# forge-able attributes (no account identity); callers may override any of them.
-DEFAULT_DEVICE_META: dict[str, Any] = {
-    "model": "HomeAssistant",
-    "os": "Linux",
-    "osVersion": "1",
-    "sdkName": "asdk",
-    "make": "HomeAssistant",
-    "network": "Wifi",
-    "type": "Mobile",
-    "lang": "en",
-    "language": "en",
-}
-
-
-def build_registration_body(
-    device_pk_b64: str,
-    client_id: str,
-    *,
-    trans_id: str,
-    device_id: str,
-    device_meta: dict[str, Any] | None = None,
-    algorithm: str = "AES-256-CBC",
-) -> dict[str, Any]:
-    """Assemble the ``dat/v2/initRegistration`` JSON body."""
-    device = dict(DEFAULT_DEVICE_META)
-    if device_meta:
-        device.update(device_meta)
-    device["deviceId"] = device_id
-    device.setdefault("fcmId", "")
-    return {
-        "Device_PK": device_pk_b64,
-        "Algorithm": algorithm,
-        "trans_id": trans_id,
-        "iam": {"client_id": client_id},
-        "device": device,
-    }
-
-
-async def register_device_key(
-    session: Any,
-    dat_base_url: str,
-    body: dict[str, Any],
-    headers: dict[str, str],
-    *,
-    timeout: float = 15.0,
-) -> str:
-    """Register a device public key and return the server ``DAT_PK``.
-
-    ``session`` is an ``aiohttp.ClientSession``; ``body`` comes from
-    :func:`build_registration_body`; ``headers`` must include the app/device
-    metadata headers T-Life sends (``bundle-id``, ``app-version``, ``asdk-version``,
-    ``device-*`` …). The endpoint is unauthenticated and requires no attestation.
-    """
-    if aiohttp is None:  # pragma: no cover
-        raise PopSigningError("register_device_key requires aiohttp")
-    url = dat_base_url.rstrip("/") + "/dat/v2/initRegistration"
-    req_headers = {"content-type": "application/json; charset=utf-8", **headers}
-    try:
-        async with session.post(
-            url,
-            json=body,
-            headers=req_headers,
-            timeout=aiohttp.ClientTimeout(total=timeout),
-        ) as response:
-            status = response.status
-            payload = await response.json(content_type=None)
-    except TimeoutError as err:
-        raise PopSigningError("Timed out registering device key") from err
-    except Exception as err:
-        if aiohttp is not None and isinstance(err, aiohttp.ClientError):
-            raise PopSigningError(f"Network error during DAT registration: {err}") from err
-        raise PopSigningError(f"Unexpected error during DAT registration: {err}") from err
-
-    if status >= 400 or not isinstance(payload, dict) or "DAT_PK" not in payload:
-        raise PopSigningError(
-            f"DAT registration failed (HTTP {status}); response missing DAT_PK"
-        )
-    return str(payload["DAT_PK"])

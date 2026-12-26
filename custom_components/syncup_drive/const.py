@@ -86,6 +86,10 @@ CONF_SUBSCRIPTION_KEY: Final = "subscription_key"
 CONF_ORIGINATOR_TOKEN: Final = "originator_token"
 CONF_SSO_SESSION_ID: Final = "sso_session_id"
 CONF_USER_ID: Final = "user_id"
+# Self-provisioned device-attestation material (headless DAT + id_token refresh).
+CONF_DAT: Final = "dat"  # 8-day device-attestation token (ras/v3/token authorization)
+CONF_DH_PRIVATE_KEY: Final = "dh_private_key"  # MODP group-14 DH key (Device_PK)
+CONF_DAT_DEVICE_ID: Final = "dat_device_id"  # base64 urn:gsma:imei x-device-id handle
 
 CONF_DEMO_SIMULATE: Final = "demo_simulate"
 CONF_REDACT_COORDINATES: Final = "redact_coordinates"
@@ -128,6 +132,9 @@ TO_REDACT_CONFIG: Final[set[str]] = {
     CONF_ORIGINATOR_TOKEN,
     CONF_SSO_SESSION_ID,
     CONF_USER_ID,
+    CONF_DAT,
+    CONF_DH_PRIVATE_KEY,
+    CONF_DAT_DEVICE_ID,
     "access_token",
     "authorization",
     "x-api-key",

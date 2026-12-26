@@ -23,10 +23,7 @@ from custom_components.syncup_drive.pop import (  # noqa: E402
     DEFAULT_EHTS_FIELDS,
     PopSigner,
     b64url,
-    build_registration_body,
     compute_edts,
-    generate_device_key,
-    rsa_public_modulus_b64,
 )
 
 
@@ -55,15 +52,6 @@ def test_compute_edts_is_case_insensitive_on_field_names():
     assert compute_edts(["X-Thing"], {"x-thing": "v"}) == compute_edts(
         ["x-thing"], {"X-Thing": "v"}
     )
-
-
-def test_device_pk_is_raw_256_byte_modulus_base64():
-    key = generate_device_key(2048)
-    pk = rsa_public_modulus_b64(key)
-    raw = base64.b64decode(pk)
-    assert len(raw) == 256  # 2048-bit modulus, big-endian, no DER wrapper
-    assert raw[0] != 0x30  # not an ASN.1 SEQUENCE
-    assert int.from_bytes(raw, "big") == key.public_key().public_numbers().n
 
 
 def test_sign_roundtrip_matches_formula_and_verifies():
@@ -128,19 +116,8 @@ def test_default_ehts_fields_end_with_method_and_uri():
     assert DEFAULT_EHTS_FIELDS[-2:] == ("http-method", "uri")
 
 
-def test_pem_roundtrip_preserves_device_pk():
+def test_pem_roundtrip_preserves_pop_public_key():
     signer = PopSigner.generate()
     pem = signer.private_pem()
-    assert PopSigner.from_pem(pem).device_pk == signer.device_pk
-
-
-def test_build_registration_body_shape():
-    body = build_registration_body(
-        "AAAA", "abc123", trans_id="t-1", device_id="d-1", device_meta={"model": "X"}
-    )
-    assert body["Device_PK"] == "AAAA"
-    assert body["Algorithm"] == "AES-256-CBC"
-    assert body["iam"] == {"client_id": "abc123"}
-    assert body["device"]["deviceId"] == "d-1"
-    assert body["device"]["model"] == "X"
-    assert body["device"]["fcmId"] == ""
+    assert PopSigner.from_pem(pem).public_pem() == signer.public_pem()
+    assert signer.public_pem().startswith("-----BEGIN PUBLIC KEY-----")

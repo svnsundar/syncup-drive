@@ -287,6 +287,6 @@ class TLifeApiClient:
         return map_dashboard(payload)
 
     def build_pop_signer_preview(self) -> str | None:  # pragma: no cover - convenience
-        """Return this key's Device_PK for registration, if a PoP signer exists."""
+        """Return this key's RSA PoP public PEM (the DAT ``cnf``), if a signer exists."""
         signer = getattr(self._auth, "_pop_signer", None)
-        return signer.device_pk if signer is not None else None
+        return signer.public_pem() if signer is not None else None

@@ -47,6 +47,7 @@ from .const import (
     CONF_CLIENT_ID,
     CONF_CLIENT_SECRET,
     CONF_DEMO_SIMULATE,
+    CONF_DH_PRIVATE_KEY,
     CONF_ENDPOINT_PROFILE,
     CONF_ENDPOINT_PROFILE_PATH,
     CONF_HEADERS,
@@ -432,19 +433,31 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Collect T-Life sender-constrained (PoP) auth material.
 
-        Requires the access token (``cnf``-bound to the device key) and that key as
-        PEM. Leaving the key blank generates a fresh one; it only works once the
-        matching token is provisioned for it via the DAT/RAS flow (user-driven).
-        The subscription key and originator token are optional. No live call is made
-        here; the coordinator's first refresh surfaces any auth error.
+        Two ways to authenticate:
+
+        * **Self-provision (phone-free, recommended):** supply ``sso_session_id`` +
+          ``user_id`` from a completed T-Mobile ID login. A fresh RSA PoP key and
+          MODP group-14 DH key are generated and stored; the coordinator's first
+          refresh self-provisions an 8-day DAT (``cnf``-bound to the RSA key) and
+          mints the 1-hour API id_token headlessly, renewing both forever after.
+        * **Manual token:** paste a current ``cnf``-bound id_token (and its device
+          key PEM). Useful for a one-off, but it cannot be refreshed without an
+          ``sso_session``.
+
+        No live call is made here; the coordinator's first refresh surfaces any auth
+        error. The subscription key and originator token are optional.
         """
         errors: dict[str, str] = {}
 
         if user_input is not None:
             token = (user_input.get(CONF_TOKEN) or "").strip()
+            sso = (user_input.get(CONF_SSO_SESSION_ID) or "").strip()
+            user_id = (user_input.get(CONF_USER_ID) or "").strip()
             pem = (user_input.get(CONF_POP_PRIVATE_KEY) or "").strip()
-            if not token:
-                errors[CONF_TOKEN] = "missing_token"
+
+            if not token and not (sso and user_id):
+                # Need either a ready token or the seed for self-provisioning.
+                errors["base"] = "need_token_or_sso"
             if pem:
                 from .pop import PopSigningError, load_private_key
 
@@ -454,10 +467,15 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors[CONF_POP_PRIVATE_KEY] = "invalid_key"
 
             if not errors:
-                if not pem:
-                    from .pop import PopSigner
+                # Generate the device keypairs when self-provisioning (or whenever a
+                # PoP key was not supplied): RSA for PoP/cnf + DH for Device_PK.
+                from .tlife_dat import DeviceKeyMaterial
 
-                    pem = PopSigner.generate().private_pem()
+                key_material = DeviceKeyMaterial.generate()
+                rsa_pem, dh_pem = key_material.to_pems()
+                if pem:
+                    # Caller supplied the PoP key explicitly; keep it, pair a DH key.
+                    rsa_pem = pem
                 self._pending_data.update(
                     {
                         CONF_TOKEN: token,
@@ -467,11 +485,10 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_SUBSCRIPTION_KEY: (
                             user_input.get(CONF_SUBSCRIPTION_KEY) or ""
                         ).strip(),
-                        CONF_SSO_SESSION_ID: (
-                            user_input.get(CONF_SSO_SESSION_ID) or ""
-                        ).strip(),
-                        CONF_USER_ID: (user_input.get(CONF_USER_ID) or "").strip(),
-                        CONF_POP_PRIVATE_KEY: pem,
+                        CONF_SSO_SESSION_ID: sso,
+                        CONF_USER_ID: user_id,
+                        CONF_POP_PRIVATE_KEY: rsa_pem,
+                        CONF_DH_PRIVATE_KEY: dh_pem,
                     }
                 )
                 return self.async_create_entry(
@@ -481,11 +498,11 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
 
         schema = vol.Schema(
             {
-                vol.Required(CONF_TOKEN, default=""): _password_selector(),
-                vol.Optional(CONF_ORIGINATOR_TOKEN, default=""): _password_selector(),
-                vol.Optional(CONF_SUBSCRIPTION_KEY, default=""): _password_selector(),
                 vol.Optional(CONF_SSO_SESSION_ID, default=""): _password_selector(),
                 vol.Optional(CONF_USER_ID, default=""): _password_selector(),
+                vol.Optional(CONF_TOKEN, default=""): _password_selector(),
+                vol.Optional(CONF_ORIGINATOR_TOKEN, default=""): _password_selector(),
+                vol.Optional(CONF_SUBSCRIPTION_KEY, default=""): _password_selector(),
                 vol.Optional(CONF_POP_PRIVATE_KEY, default=""): _multiline_text_selector(),
             }
         )
