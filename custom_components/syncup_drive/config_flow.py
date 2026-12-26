@@ -6,7 +6,6 @@ import json
 from typing import Any
 
 import voluptuous as vol
-
 from homeassistant.components import webhook
 from homeassistant.config_entries import (
     ConfigEntry,
@@ -42,6 +41,7 @@ from .const import (
     AUTH_MODES,
     AUTH_NONE,
     AUTH_OAUTH2_REFRESH,
+    AUTH_TLIFE_POP,
     CONF_AUTH_MODE,
     CONF_BASE_URL,
     CONF_CLIENT_ID,
@@ -53,10 +53,13 @@ from .const import (
     CONF_HTTP_METHOD,
     CONF_MODE,
     CONF_NAME,
+    CONF_ORIGINATOR_TOKEN,
+    CONF_POP_PRIVATE_KEY,
     CONF_REDACT_COORDINATES,
     CONF_REFRESH_TOKEN,
     CONF_REQUEST_TIMEOUT,
     CONF_SCAN_INTERVAL,
+    CONF_SUBSCRIPTION_KEY,
     CONF_TOKEN,
     CONF_TOKEN_SCOPE,
     CONF_TOKEN_URL,
@@ -365,6 +368,9 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
         auth_mode = self._pending_data.get(CONF_AUTH_MODE, AUTH_BEARER)
         errors: dict[str, str] = {}
 
+        if auth_mode == AUTH_TLIFE_POP:
+            return await self._async_step_tlife_pop(user_input)
+
         if user_input is not None:
             token = (user_input.get(CONF_TOKEN) or "").strip()
             refresh_token = (user_input.get(CONF_REFRESH_TOKEN) or "").strip()
@@ -415,6 +421,66 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 }
             )
 
+        return self.async_show_form(
+            step_id="tlife_auth", data_schema=schema, errors=errors
+        )
+
+    async def _async_step_tlife_pop(
+        self, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult:
+        """Collect T-Life sender-constrained (PoP) auth material.
+
+        Requires the access token (``cnf``-bound to the device key) and that key as
+        PEM. Leaving the key blank generates a fresh one; it only works once the
+        matching token is provisioned for it via the DAT/RAS flow (user-driven).
+        The subscription key and originator token are optional. No live call is made
+        here; the coordinator's first refresh surfaces any auth error.
+        """
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            token = (user_input.get(CONF_TOKEN) or "").strip()
+            pem = (user_input.get(CONF_POP_PRIVATE_KEY) or "").strip()
+            if not token:
+                errors[CONF_TOKEN] = "missing_token"
+            if pem:
+                from .pop import PopSigningError, load_private_key
+
+                try:
+                    load_private_key(pem)
+                except PopSigningError:
+                    errors[CONF_POP_PRIVATE_KEY] = "invalid_key"
+
+            if not errors:
+                if not pem:
+                    from .pop import PopSigner
+
+                    pem = PopSigner.generate().private_pem()
+                self._pending_data.update(
+                    {
+                        CONF_TOKEN: token,
+                        CONF_ORIGINATOR_TOKEN: (
+                            user_input.get(CONF_ORIGINATOR_TOKEN) or ""
+                        ).strip(),
+                        CONF_SUBSCRIPTION_KEY: (
+                            user_input.get(CONF_SUBSCRIPTION_KEY) or ""
+                        ).strip(),
+                        CONF_POP_PRIVATE_KEY: pem,
+                    }
+                )
+                return self.async_create_entry(
+                    title=self._pending_data.get(CONF_NAME, f"{DEFAULT_NAME} (API)"),
+                    data=dict(self._pending_data),
+                )
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_TOKEN, default=""): _password_selector(),
+                vol.Optional(CONF_ORIGINATOR_TOKEN, default=""): _password_selector(),
+                vol.Optional(CONF_SUBSCRIPTION_KEY, default=""): _password_selector(),
+                vol.Optional(CONF_POP_PRIVATE_KEY, default=""): _multiline_text_selector(),
+            }
+        )
         return self.async_show_form(
             step_id="tlife_auth", data_schema=schema, errors=errors
         )

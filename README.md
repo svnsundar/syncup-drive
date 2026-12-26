@@ -7,6 +7,7 @@ Home Assistant custom integration and capture toolkit for **T-Mobile SyncUP DRIV
 - **March 2025:** T-Mobile retired the legacy Mojio-backed SyncUP DRIVE platform (`io.moj.mobile.android.motion`, older 6200 / 6500 / SD-7000T devices). Integrations built on Mojio (`mojio-home-assistant`, etc.) no longer work for current units.
 - **2026:** The standalone `com.tmobile.drive` app (SD-7000T1, hardware by MUNIC FCC `A6GC4D-4G4USV7`) migrated into **T-Life** (`com.tmobile.tuesdays` / `com.tmobile.pr.mytmobile`).
 - **No public API:** T-Mobile does **not** offer a public consumer API or active OpenID Connect discovery endpoint for SyncUP DRIVE in T-Life.
+- **Backend since reverse-engineered (from your own session):** the current T-Life backend is `t-life.t-mobile.com` under `syncup/v3/auth/*`, protected by an 8-day access token plus a **required per-request PoP signature** (`x-authorization`, `ehts`/`edts`) bound to a device RSA key. The `tlife_pop` auth mode implements this; see [`docs/TLIFE_RECON_FINDINGS.md`](docs/TLIFE_RECON_FINDINGS.md). These are endpoints observed in a personal capture, not published or guessed — you still supply your own token/device key.
 
 Because there is no public API, this repository **never fabricates or hardcodes fake T-Mobile URLs**. Instead, it supports three practical modes so you can run Home Assistant automations right now and plug in live API telemetry once captured from your own account.
 
@@ -19,6 +20,22 @@ Because there is no public API, this repository **never fabricates or hardcodes 
 | **T-Life API Profile** (`tlife_api`) | Full live polling (GPS, fuel, battery, odometer, DTCs, trips) | Configurable REST endpoint profile (`base_url`, `vehicles_endpoint`, `auth_mode`, headers, JSON dot-path mapping). Generate `endpoint_profile.json` from your own captured session with [`tools/har_to_adapter.py`](tools/har_to_adapter.py). |
 | **Webhook / Tasker Bridge** (`webhook`) | Immediate zero-API alerts & external push scripts | Registers a unique HA webhook URL that merges partial or full `VehicleState` JSON payloads and persists state across restarts. Pairs with the included [`tlife_notification_to_syncup.yaml`](blueprints/automation/tlife_notification_to_syncup.yaml) blueprint, Tasker, or [`tools/tlife_bridge.py`](tools/tlife_bridge.py). |
 | **Demo** (`demo`) | Testing dashboards & automations immediately | Built-in simulated 2-vehicle dataset with optional simulated movement/telemetry — zero credentials required. |
+
+### Auth modes for `tlife_api`
+
+`none` / `bearer` / `oauth2_refresh` drive the generic configurable client. The
+fourth mode, **`tlife_pop`**, targets the real T-Life backend directly:
+
+- Defaults `base_url` to `https://t-life.t-mobile.com/` and the dashboard endpoint
+  `syncup/v3/auth/fetch/dashboard`; responses map automatically (no profile needed).
+- You supply the **access token** (`authorization`, ~8-day life) and the **device
+  private key** (PEM) that token's `cnf` claim is bound to; optionally the
+  `x-subscription-key` and `x-auth-originator`. The integration mints the required
+  short-lived PoP (`x-authorization`) per request.
+- Leaving the key blank generates a fresh one — usable only once a token is
+  provisioned for it via the DAT/RAS flow (the T-Mobile ID login stays user-driven).
+
+See [`docs/TLIFE_RECON_FINDINGS.md`](docs/TLIFE_RECON_FINDINGS.md) for the full scheme.
 
 ---
 

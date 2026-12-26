@@ -61,7 +61,10 @@ class TestMetadataAndTranslations:
         assert manifest["config_flow"] is True
         assert manifest["iot_class"] == "cloud_polling"
         assert manifest["version"] == "0.1.0"
-        assert manifest["requirements"] == []
+        # T-Life PoP signing needs PyJWT + cryptography (both ship with HA core).
+        reqs = manifest["requirements"]
+        assert any(r.lower().startswith("pyjwt") for r in reqs)
+        assert any(r.lower().startswith("cryptography") for r in reqs)
         assert "http" in manifest["dependencies"]
         assert "webhook" in manifest["dependencies"]
 
