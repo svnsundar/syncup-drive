@@ -38,8 +38,25 @@ from dataclasses import dataclass
 from typing import Any
 
 RAS_TOKEN_PATH = "ras/v3/token"
+# First-factor password login endpoint (env key API_AUTH_CODE). The password body goes
+# here, NOT to ras/v3/token (API_TOKEN), which is only the later code/sso -> id_token
+# exchange. Posting the password body to ras/v3/token is refused "Unauthorized client".
+RAS_CODE_PATH = "ras/v3/code"
 DEFAULT_SCOPE = (
     "TMO_ID_profile extended_lines consent associated_lines openid role ban_roles"
+)
+
+# The ras/v3/code PoP (x-authorization) signs ONLY the four request headers it is sent
+# with, in this order, plus the body — exactly as the SDK's PopImpl.signPostWithPop does.
+# This is NOT the long RAS_POP_EHTS set (that was inferred and is rejected here). edts is
+# still hex(sha256(concat of values)); no ``hash`` JWT header. Verified live 2026-12-26.
+RAS_CODE_CONTENT_TYPE = "application/json; charset=utf-8"
+RAS_CODE_POP_EHTS: tuple[str, ...] = (
+    "content-type",
+    "accept-language",
+    "x-device-id",
+    "authorization",
+    "body",
 )
 
 # The brass "DatPop" x-authorization ehts for ras/v3/token (and dat profile calls),
@@ -451,28 +468,40 @@ async def async_ras_login(
     client_id: str = "TWorld",
     timeout: float = 15.0,
 ) -> RasLoginResult:
-    """Do the first ``ras/v3/token`` call with username + password.
+    """Do the first-factor ``ras/v3/code`` call with username + password.
 
     Presents ``dat`` as the bearer and signs a DatPop over the exact body. Returns
     either an id_token (no MFA) or an MFA challenge (``needs_mfa`` + ``web_view_url``
     + the pending ``sso_session_id``). Raises :class:`RasLoginError` when the server
-    rejects the credentials. Not live-verified end-to-end (needs real creds + MFA).
+    rejects the credentials. The password login is live-verified (HTTP 200 +
+    ``web_view_url``); ``device_meta`` is accepted for API compatibility but unused
+    (the ``ras/v3/code`` body carries no ``device`` object).
     """
     import aiohttp
 
     trans_id = str(uuid.uuid4())
-    device = _ras_device(device_id_b64, device_meta)
 
     body_obj = build_password_login_body(
         username, password, client_id=client_id, scope=scope,
-        device=device, trans_id=trans_id,
+        device=None, trans_id=trans_id,
     )
+    # The ras/v3/code body carries no device object and platform "android <release>".
+    body_obj.pop("device", None)
+    body_obj["platform"] = "android 13"
     body_str = json.dumps(body_obj, separators=(",", ":"))
 
-    headers = _ras_headers(device_id_b64, dat, trans_id=trans_id)
-    headers["x-authorization"] = build_dat_pop(rsa_private_key, headers, body_str)
+    # SDK signPostWithPop: sign exactly these request headers + body (hex edts).
+    headers = {
+        "content-type": RAS_CODE_CONTENT_TYPE,
+        "accept-language": "en-US",
+        "x-device-id": device_id_b64,
+        "authorization": dat,
+    }
+    headers["x-authorization"] = build_dat_pop(
+        rsa_private_key, headers, body_str, ehts_fields=RAS_CODE_POP_EHTS,
+    )
 
-    url = dat_base_url.rstrip("/") + "/" + RAS_TOKEN_PATH
+    url = dat_base_url.rstrip("/") + "/" + RAS_CODE_PATH
     try:
         async with session.post(
             url,
@@ -483,7 +512,7 @@ async def async_ras_login(
             status = response.status
             payload = await response.json(content_type=None)
     except TimeoutError as err:
-        raise RuntimeError("Timed out during ras/v3/token password login") from err
+        raise RuntimeError("Timed out during ras/v3/code password login") from err
 
     id_token = extract_id_token(payload)
     needs_mfa = id_token is None and _needs_2fa(payload)
