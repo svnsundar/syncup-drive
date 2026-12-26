@@ -1,0 +1,12 @@
+{
+  "domain": "syncup_drive",
+  "name": "T-Mobile SyncUP DRIVE",
+  "codeowners": ["@svnsundar"],
+  "config_flow": true,
+  "dependencies": ["http", "webhook"],
+  "documentation": "https://github.com/svnsundar/syncup-drive",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/svnsundar/syncup-drive/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

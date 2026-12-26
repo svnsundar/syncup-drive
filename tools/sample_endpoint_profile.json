@@ -1,0 +1,43 @@
+{
+  "_comment": "TEMPLATE / EXAMPLE ONLY — NOT a real T-Mobile or T-Life API endpoint. Replace base_url, vehicles_endpoint, items_path, and field_map using tools/har_to_adapter.py from your own captured session.",
+  "profile_name": "Example T-Life Vehicle Profile (TEMPLATE)",
+  "is_template": true,
+  "base_url": "https://api.example.invalid",
+  "vehicles_endpoint": "/v1/vehicles",
+  "auth_mode": "bearer",
+  "token_url": "",
+  "client_id": "",
+  "headers": {
+    "Accept": "application/json"
+  },
+  "items_path": "data.vehicles",
+  "field_map": {
+    "vehicle_id": "id",
+    "name": "displayName",
+    "vin": "vin",
+    "make": "vehicle.make",
+    "model": "vehicle.model",
+    "year": "vehicle.year",
+    "device_id": "device.id",
+    "device_model": "device.model",
+    "latitude": "location.lat",
+    "longitude": "location.lon",
+    "accuracy": "location.accuracyMeters",
+    "speed_mph": "telemetry.speedMph",
+    "heading": "location.heading",
+    "address": "location.address",
+    "fuel_level_pct": "telemetry.fuelLevelPercent",
+    "battery_voltage": "telemetry.batteryVoltage",
+    "odometer_miles": "telemetry.odometerMiles",
+    "ignition_on": "status.ignitionOn",
+    "is_parked": "status.parked",
+    "is_online": "status.online",
+    "check_engine_on": "diagnostics.checkEngineLight",
+    "low_battery": "diagnostics.lowBatteryAlert",
+    "disturbance_alert": "alerts.disturbance",
+    "tow_alert": "alerts.tow",
+    "dtcs": "diagnostics.dtcs",
+    "signal_strength": "device.signalStrength",
+    "last_updated": "updatedAt"
+  }
+}

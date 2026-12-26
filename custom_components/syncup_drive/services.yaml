@@ -1,0 +1,169 @@
+update_vehicle_state:
+  name: Update vehicle state
+  description: Push or merge vehicle telemetry into SyncUP DRIVE (useful for Tasker, scripts, or HA automations).
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID to target. When omitted, all loaded SyncUP DRIVE entries are updated.
+      example: 01JXXXXXXXXXXXXXXX
+      selector:
+        text:
+    vehicle_id:
+      name: Vehicle ID
+      description: Unique vehicle identifier.
+      example: my_suv
+      selector:
+        text:
+    name:
+      name: Vehicle name
+      description: Friendly display name for the vehicle.
+      example: Family SUV
+      selector:
+        text:
+    latitude:
+      name: Latitude
+      description: GPS latitude in decimal degrees.
+      selector:
+        number:
+          min: -90
+          max: 90
+          step: any
+          mode: box
+    longitude:
+      name: Longitude
+      description: GPS longitude in decimal degrees.
+      selector:
+        number:
+          min: -180
+          max: 180
+          step: any
+          mode: box
+    accuracy:
+      name: GPS accuracy
+      description: Location accuracy in meters.
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+    speed_mph:
+      name: Speed (mph)
+      description: Current vehicle speed in miles per hour.
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+    heading:
+      name: Heading
+      description: Compass heading in degrees (0-360).
+      selector:
+        number:
+          min: 0
+          max: 360
+          step: any
+          mode: box
+    address:
+      name: Address
+      description: Reverse-geocoded street address.
+      selector:
+        text:
+    fuel_level_pct:
+      name: Fuel level (%)
+      description: Fuel level percentage (0-100).
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: any
+          mode: box
+    battery_voltage:
+      name: Battery voltage (V)
+      description: 12V battery voltage.
+      selector:
+        number:
+          min: 0
+          max: 24
+          step: any
+          mode: box
+    odometer_miles:
+      name: Odometer (mi)
+      description: Total vehicle odometer reading in miles.
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+    ignition_on:
+      name: Ignition on
+      description: Whether the ignition is currently on.
+      selector:
+        boolean:
+    is_parked:
+      name: Parked
+      description: Whether the vehicle is currently parked.
+      selector:
+        boolean:
+    is_online:
+      name: Online
+      description: Whether the device is online/connected.
+      selector:
+        boolean:
+    check_engine_on:
+      name: Check engine light
+      description: Whether the check engine light (MIL) is illuminated.
+      selector:
+        boolean:
+    low_battery:
+      name: Low battery
+      description: Whether a low battery alert is active.
+      selector:
+        boolean:
+    disturbance_alert:
+      name: Disturbance alert
+      description: Whether a disturbance/bump alert is active.
+      selector:
+        boolean:
+    tow_alert:
+      name: Tow alert
+      description: Whether a tow alert is active.
+      selector:
+        boolean:
+    dtcs:
+      name: Diagnostic trouble codes
+      description: List of DTC strings or objects ({code, description, severity}).
+      selector:
+        object:
+    signal_strength:
+      name: Signal strength
+      description: Device cellular signal strength (percentage or dBm).
+      selector:
+        number:
+          step: 1
+          mode: box
+    last_trip:
+      name: Last trip
+      description: Optional trip summary object ({trip_id, distance_miles, duration_seconds, max_speed_mph, avg_mpg, started_at, ended_at}).
+      selector:
+        object:
+    last_updated:
+      name: Last updated
+      description: ISO-8601 timestamp for the update (defaults to current UTC time).
+      selector:
+        text:
+    payload:
+      name: Raw payload
+      description: Optional VehicleState-compatible or flat telemetry object (merged with top-level fields).
+      selector:
+        object:
+
+refresh:
+  name: Refresh vehicles
+  description: Request an immediate telemetry refresh for SyncUP DRIVE entries.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID to refresh. When omitted, all loaded SyncUP DRIVE entries are refreshed.
+      example: 01JXXXXXXXXXXXXXXX
+      selector:
+        text:

@@ -1,0 +1,139 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "T-Mobile SyncUP DRIVE",
+        "description": "Choose how Home Assistant should receive SyncUP DRIVE vehicle data. T-Mobile retired the legacy Mojio API in March 2025 and moved SD-7000T1 devices into T-Life with no public consumer API.",
+        "data": {
+          "mode": "Operating mode"
+        }
+      },
+      "demo": {
+        "title": "Configure Demo Mode",
+        "description": "Creates two realistic sample vehicles so you can test entities, trackers, and dashboards immediately without any external account.",
+        "data": {
+          "name": "Entry name",
+          "demo_simulate": "Simulate live movement and telemetry",
+          "scan_interval": "Update interval (seconds)",
+          "redact_coordinates": "Redact coordinates and addresses in diagnostics"
+        }
+      },
+      "webhook": {
+        "title": "Configure Webhook Mode",
+        "description": "Push-only mode for Tasker, scripts, or automations. Leave the webhook ID blank to generate a unique ID automatically.",
+        "data": {
+          "name": "Entry name",
+          "webhook_id": "Webhook ID (optional)",
+          "webhook_secret": "Webhook secret (optional)",
+          "redact_coordinates": "Redact coordinates and addresses in diagnostics"
+        }
+      },
+      "tlife_api": {
+        "title": "Configure Custom REST API Profile",
+        "description": "Supply a REST endpoint and JSON-path mapping discovered from your own T-Life session (for example using tools/har_to_adapter.py). No T-Mobile URLs are hardcoded.",
+        "data": {
+          "name": "Entry name",
+          "base_url": "API base URL",
+          "vehicles_endpoint": "Vehicles endpoint path",
+          "http_method": "HTTP method",
+          "auth_mode": "Authentication mode",
+          "endpoint_profile_path": "Endpoint profile JSON file path (optional)",
+          "endpoint_profile": "Endpoint profile JSON (inline)",
+          "headers": "Custom HTTP headers JSON (optional)",
+          "scan_interval": "Polling interval (seconds)",
+          "verify_ssl": "Verify SSL certificates",
+          "redact_coordinates": "Redact coordinates and addresses in diagnostics"
+        }
+      },
+      "tlife_auth": {
+        "title": "API Authentication",
+        "description": "Enter credentials for your configured REST endpoint.",
+        "data": {
+          "token": "Bearer / access token",
+          "refresh_token": "OAuth2 refresh token",
+          "token_url": "OAuth2 token endpoint URL",
+          "client_id": "OAuth2 client ID (optional)",
+          "client_secret": "OAuth2 client secret (optional)",
+          "token_scope": "OAuth2 scope (optional)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate SyncUP DRIVE",
+        "description": "Your API token was rejected or expired. Enter updated credentials to resume polling.",
+        "data": {
+          "token": "Bearer / access token",
+          "refresh_token": "OAuth2 refresh token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to the configured endpoint.",
+      "invalid_auth": "Authentication failed. Check your token or OAuth2 credentials.",
+      "invalid_json": "Must be a valid JSON object.",
+      "invalid_profile": "Endpoint profile could not be loaded or did not match the API response.",
+      "invalid_url": "Enter a valid URL starting with http:// or https://.",
+      "missing_token": "Provide the required token credential."
+    },
+    "abort": {
+      "already_configured": "This webhook or endpoint is already configured.",
+      "reauth_successful": "Re-authentication succeeded."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "SyncUP DRIVE Options",
+        "description": "Adjust polling, privacy, or connection settings for this entry.",
+        "data": {
+          "demo_simulate": "Simulate live movement and telemetry",
+          "scan_interval": "Polling interval (seconds)",
+          "webhook_secret": "Webhook secret (optional)",
+          "base_url": "API base URL",
+          "vehicles_endpoint": "Vehicles endpoint path",
+          "http_method": "HTTP method",
+          "auth_mode": "Authentication mode",
+          "token": "Bearer / access token",
+          "refresh_token": "OAuth2 refresh token",
+          "token_url": "OAuth2 token endpoint URL",
+          "client_id": "OAuth2 client ID (optional)",
+          "client_secret": "OAuth2 client secret (optional)",
+          "endpoint_profile_path": "Endpoint profile JSON file path (optional)",
+          "endpoint_profile": "Endpoint profile JSON (inline)",
+          "headers": "Custom HTTP headers JSON (optional)",
+          "verify_ssl": "Verify SSL certificates",
+          "redact_coordinates": "Redact coordinates and addresses in diagnostics"
+        }
+      }
+    },
+    "error": {
+      "invalid_json": "Must be a valid JSON object.",
+      "invalid_url": "Enter a valid URL starting with http:// or https://."
+    }
+  },
+  "selector": {
+    "operating_mode": {
+      "options": {
+        "demo": "Demo mode (2 simulated sample vehicles)",
+        "webhook": "Webhook push mode (Tasker / scripts / automations)",
+        "tlife_api": "T-Life API profile mode (custom REST endpoint + JSON-path mapping)"
+      }
+    },
+    "auth_mode": {
+      "options": {
+        "none": "None",
+        "bearer": "Bearer token",
+        "oauth2_refresh": "OAuth2 refresh token"
+      }
+    }
+  },
+  "services": {
+    "update_vehicle_state": {
+      "name": "Update vehicle state",
+      "description": "Push or merge vehicle telemetry into SyncUP DRIVE."
+    },
+    "refresh": {
+      "name": "Refresh vehicles",
+      "description": "Request an immediate telemetry refresh for SyncUP DRIVE entries."
+    }
+  }
+}

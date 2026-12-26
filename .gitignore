@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Local API captures & generated private profiles (NEVER commit real tokens/VIN/GPS)
+*.har
+*.jsonl
+*.mitm
+*.chls
+*.proxymanlogv2
+endpoint_profile.json
+redacted_fixture.json
+syncup_capture*.jsonl
+captures/
+private/
