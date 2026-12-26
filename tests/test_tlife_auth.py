@@ -11,6 +11,7 @@ from custom_components.syncup_drive.auth import AuthConfig, SyncUpDriveAuthManag
 from custom_components.syncup_drive.const import AUTH_TLIFE_POP
 from custom_components.syncup_drive.tlife_auth import (
     RAS_POP_EHTS,
+    _ras_device,
     build_dat_pop,
     build_sso_refresh_body,
     decode_jwt_exp,
@@ -273,3 +274,62 @@ async def test_tlife_pop_headless_self_refresh_end_to_end():
     assert persisted["token"] == id_token
     assert persisted["sso_session_id"] == "rolled"
     assert "dat" in persisted
+
+
+def test_ras_device_is_snake_case_with_device_ids():
+    dev = _ras_device("DEVID")
+    # snake_case schema the ras endpoint expects (NOT the DAT camelCase block)
+    assert dev["device_id"] == "DEVID"
+    assert dev["x_device_id"] == "DEVID"
+    for key in ("device_model", "device_os", "os_version", "sdk_name", "app_pkg_id"):
+        assert key in dev
+    assert "deviceId" not in dev and "deviceModel" not in dev  # no camelCase leakage
+
+
+async def test_async_ras_login_sends_snake_case_device_and_detects_mfa(
+    fake_session_cls, fake_response_cls
+):
+    import json as _json
+
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from custom_components.syncup_drive.tlife_auth import async_ras_login
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    session = fake_session_cls(
+        [
+            fake_response_cls(
+                status=200,
+                json_data={
+                    "actions": [{"action": "validate_2nd_factor"}],
+                    "web_view_url": "https://verify.example/mfa",
+                    "sso_session_id": "pending-sso",
+                    "user_id": "U-9",
+                },
+            )
+        ]
+    )
+
+    result = await async_ras_login(
+        session,
+        "https://brass.example",
+        username="5555550100",
+        password="pw",
+        dat=_jwt(2000000000),
+        device_id_b64="dev-id",
+        rsa_private_key=key,
+    )
+    assert result.needs_mfa is True
+    assert result.web_view_url == "https://verify.example/mfa"
+    assert result.sso_session_id == "pending-sso"
+    assert result.user_id == "U-9"
+
+    _method, url, kwargs = session.calls[0]
+    assert url.endswith("/ras/v3/token")
+    assert "data" in kwargs and "json" not in kwargs  # raw body so DatPop matches
+    body = _json.loads(kwargs["data"])
+    assert body["web_session"] is False  # password login uses web_session=False
+    assert body["device"]["device_id"] == "dev-id"
+    assert body["device"]["x_device_id"] == "dev-id"
+    assert "deviceId" not in body["device"]
