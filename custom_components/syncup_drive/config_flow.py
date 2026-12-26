@@ -76,6 +76,17 @@ CONF_PASSWORD = "password"
 CONF_REDIRECT_URL = "redirect_url"
 
 
+def _encode_signin_url(url: str) -> str:
+    """Make the T-Mobile sign-in URL safe to paste into a browser address bar.
+
+    T-Mobile returns the authorize URL with *literal spaces* in the ``scope`` value
+    (``scope=TMO_ID_profile extended_lines …``); a browser truncates or mis-handles
+    that. Percent-encode the spaces (and any other whitespace) without touching the
+    rest of the URL, which the server already returned in the form it expects.
+    """
+    return (url or "").replace(" ", "%20").replace("\t", "%09")
+
+
 def _extract_session_from_redirect(pasted: str) -> tuple[str, str] | None:
     """Pull ``(sso_session_id, user_id)`` out of the browser-login redirect.
 
@@ -240,7 +251,7 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
             return self._async_finalize(result.id_token, result.sso_session_id or "")
 
         if result.needs_mfa:
-            self._pending["verify_url"] = result.web_view_url or ""
+            self._pending["verify_url"] = _encode_signin_url(result.web_view_url or "")
             return await self.async_step_mfa()
 
         errors["base"] = "invalid_auth"
