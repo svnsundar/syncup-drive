@@ -287,12 +287,8 @@ async def async_mint_id_token(
 
     id_token = extract_id_token(payload)
     if status != 200 or not id_token:
-        detail = ""
-        if isinstance(payload, dict):
-            detail = str(payload.get("error_description") or payload.get("error") or "")
         raise RuntimeError(
-            f"ras/v3/token id_token mint failed (HTTP {status})"
-            + (f": {detail}" if detail else "")
+            f"ras/v3/token id_token mint failed (HTTP {status}): {_response_detail(payload)}"
         )
     return IdTokenResult(
         id_token=id_token,
@@ -345,6 +341,19 @@ def build_password_login_body(
         "re_auth": "auto",
         "isLinkALineFlow": "false",
     }
+
+
+def _response_detail(payload: Any) -> str:
+    """A short, log-safe description of a ras/dat error response body."""
+    if isinstance(payload, dict):
+        specific = payload.get("error_description") or payload.get("error")
+        if specific:
+            return str(specific)
+    try:
+        text = json.dumps(payload)
+    except (TypeError, ValueError):
+        text = str(payload)
+    return text[:300]
 
 
 def _needs_2fa(payload: Any) -> bool:
@@ -436,11 +445,8 @@ async def async_ras_login(
     user_id = payload.get("user_id") if isinstance(payload, dict) else None
 
     if status != 200 or (id_token is None and not needs_mfa):
-        detail = ""
-        if isinstance(payload, dict):
-            detail = str(payload.get("error_description") or payload.get("error") or "")
         raise RasLoginError(
-            f"T-Mobile ID login rejected (HTTP {status})" + (f": {detail}" if detail else "")
+            f"T-Mobile ID login rejected (HTTP {status}): {_response_detail(payload)}"
         )
 
     return RasLoginResult(

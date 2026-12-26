@@ -172,15 +172,17 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 rsa_private_key=key_material.rsa_private,
             )
         except RasLoginError as err:
-            _LOGGER.debug("T-Mobile ID login rejected: %s", err)
+            # Visible at the default log level, with T-Mobile's own response, so a
+            # rejected sign-in can be diagnosed without enabling debug logging.
+            _LOGGER.warning("SyncUP DRIVE sign-in rejected by T-Mobile: %s", err)
             errors["base"] = "invalid_auth"
             return self._reshow(errors)
         except DatProvisionError as err:
-            _LOGGER.debug("DAT self-provisioning failed: %s", err)
+            _LOGGER.warning("SyncUP DRIVE device-key self-provisioning failed: %s", err)
             errors["base"] = "cannot_connect"
             return self._reshow(errors)
         except (TimeoutError, OSError) as err:
-            _LOGGER.debug("Network error during login: %s", err)
+            _LOGGER.warning("SyncUP DRIVE network error during sign-in: %s", err)
             errors["base"] = "cannot_connect"
             return self._reshow(errors)
 
@@ -249,7 +251,7 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                     ).rsa_private,
                 )
             except (RuntimeError, ValueError) as err:
-                _LOGGER.debug("Post-MFA id_token exchange failed: %s", err)
+                _LOGGER.warning("SyncUP DRIVE post-MFA token exchange failed: %s", err)
                 errors["base"] = "mfa_incomplete"
             else:
                 return self._async_finalize(minted.id_token, minted.sso_session_id)
