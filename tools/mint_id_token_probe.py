@@ -208,6 +208,35 @@ def _read_text(path: str, label: str) -> str:
     return text
 
 
+def _load_session_file(path: str) -> tuple[str, str]:
+    """Read ``(sso_session_id, user_id)`` from a session JSON file.
+
+    Accepts a single ``{"sso_session_id": ..., "user_id": ...}`` object or the
+    extractor's list of pairs — from a list, the latest pair that reached an
+    id_token is preferred, else the last one. ``uid:`` prefixes are stripped.
+    """
+    try:
+        doc = json.loads(_read_text(path, "--session-file"))
+    except json.JSONDecodeError as err:
+        raise ProbeError(f"--session-file is not valid JSON: {err}") from err
+    if isinstance(doc, list):
+        if not doc:
+            raise ProbeError("--session-file list is empty")
+        verified = [d for d in doc if isinstance(d, dict) and d.get("with_id_token")]
+        chosen = (verified or doc)[-1]
+    elif isinstance(doc, dict):
+        chosen = doc
+    else:
+        raise ProbeError("--session-file must be a JSON object or list")
+    sso = chosen.get("sso_session_id")
+    user = str(chosen.get("user_id") or chosen.get("raw_user_id") or "")
+    if user.startswith("uid:"):
+        user = user[4:]
+    if not sso or not user:
+        raise ProbeError("--session-file entry lacks sso_session_id/user_id")
+    return sso, user
+
+
 def gather_inputs(args: argparse.Namespace) -> dict[str, Any]:
     """Resolve device material + session from --entry and/or explicit flags."""
     material: dict[str, Any] = dict.fromkeys(
@@ -228,6 +257,16 @@ def gather_inputs(args: argparse.Namespace) -> dict[str, Any]:
             raise ProbeError(f"--entry is not valid JSON: {err}") from err
         material.update(find_device_material(doc))
 
+    if args.session_file:
+        sso, user = _load_session_file(args.session_file)
+        material[CONF_SSO_SESSION_ID] = sso
+        material[CONF_USER_ID] = user
+
+    if args.generate_keys:
+        rsa_pem, dh_pem = DeviceKeyMaterial.generate().to_pems()
+        material[CONF_POP_PRIVATE_KEY] = rsa_pem
+        material[CONF_DH_PRIVATE_KEY] = dh_pem
+
     # Explicit flags override whatever came from --entry.
     if args.rsa_key:
         material[CONF_POP_PRIVATE_KEY] = _read_text(args.rsa_key, "--rsa-key")
@@ -247,15 +286,17 @@ def gather_inputs(args: argparse.Namespace) -> dict[str, Any]:
         for label, key in (
             ("RSA PoP key", CONF_POP_PRIVATE_KEY),
             ("DH key", CONF_DH_PRIVATE_KEY),
-            ("device id", CONF_DAT_DEVICE_ID),
             ("user id", CONF_USER_ID),
             ("sso_session_id", CONF_SSO_SESSION_ID),
         )
         if not material.get(key)
     ]
-    # A DAT is only required when we are not self-provisioning a fresh one.
-    if not args.provision and not material.get(CONF_DAT):
-        missing.append("DAT")
+    # When self-provisioning, the DAT and device id are generated; else required.
+    if not (args.provision or args.generate_keys):
+        if not material.get(CONF_DAT_DEVICE_ID):
+            missing.append("device id")
+        if not material.get(CONF_DAT):
+            missing.append("DAT")
     if missing:
         raise ProbeError("missing required input(s): " + ", ".join(missing))
 
@@ -279,7 +320,7 @@ async def mint_from_material(
         raise ProbeError(f"could not load device keys: {err}") from err
 
     dat = material.get(CONF_DAT)
-    device_id = material[CONF_DAT_DEVICE_ID]
+    device_id = material.get(CONF_DAT_DEVICE_ID)
 
     if provision:
         print("→ self-provisioning a fresh DAT (ignoring any supplied DAT)…")
@@ -328,7 +369,7 @@ async def run_probe(args: argparse.Namespace, session: Any) -> dict[str, Any]:
         material,
         base_url=args.base_url,
         timeout=args.timeout,
-        provision=args.provision,
+        provision=args.provision or args.generate_keys,
     )
 
 
@@ -361,6 +402,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device-id", help="base64 x-device-id handle (overrides --entry)")
     parser.add_argument("--user-id", help="verified user_id (U-… GUID); overrides --entry")
     parser.add_argument("--sso-session-id", help="verified sso_session_id; overrides --entry")
+    parser.add_argument(
+        "--session-file",
+        help="JSON with sso_session_id + user_id (or the extractor's list); picks the verified pair",
+    )
+    parser.add_argument(
+        "--generate-keys",
+        action="store_true",
+        help="generate fresh RSA+DH device keys and self-provision a DAT (no stored entry needed)",
+    )
     parser.add_argument(
         "--provision",
         action="store_true",
