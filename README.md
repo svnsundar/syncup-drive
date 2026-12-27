@@ -25,12 +25,13 @@ T-Mobile asks, and that's it. Under the hood Home Assistant:
    DAT is `cnf`-bound to *Home Assistant's own* key. No phone, no Frida — this crypto
    was reverse-engineered and proven live (see
    [`docs/TLIFE_SELFPROVISION_HANDOFF.md`](docs/TLIFE_SELFPROVISION_HANDOFF.md)).
-3. **Signs you in** via `ras/v3/token`. If T-Mobile requires verification (SMS code,
-   push, biometric), the flow gives you a sign-in link to open in any browser — that
-   verification can't run inside Home Assistant (NokNok/Akamai webview). After signing
-   in, the browser lands on a `https://localhost?…` address (it won't load; just copy
-   the URL from the address bar) that carries a verified session; you paste it back and
-   HA exchanges it — with its own DAT — for the key-bound API token.
+3. **Signs you in** with your T-Mobile ID. If T-Mobile requires verification (SMS code,
+   push, or biometric) — it does for most accounts — that step runs in T-Mobile's own
+   hardened webview (NokNok/Akamai), which can't execute inside Home Assistant, so the
+   flow hands you a sign-in link to finish in a browser and takes back the
+   `https://localhost?…` address it lands on (it won't load; just copy the URL from the
+   address bar) to exchange — with HA's own DAT — for the key-bound API token. **This
+   browser hand-off is still being validated** (see status below).
 4. **Mints the 1-hour API id_token** (`id_tokens[0].id_token.direct`, `cnf`-bound) used
    as the SyncUP API `authorization`, and signs a per-request PoP (`x-authorization`).
 
@@ -40,11 +41,15 @@ stored session, and the 8-day DAT re-provisions itself before it lapses. Your
 rolled session are persisted. The backend host (`t-life.t-mobile.com`) and endpoints
 are built in; there is no base URL, token, or endpoint profile to paste.
 
-> **Heads-up on the login path:** the `initRegistration` + `dat/v2/token` DAT
-> self-provisioning is proven live. The `ras/v3/token` password→MFA login is
-> implemented faithfully from a capture but has **not** been verified end-to-end (it
-> needs a real account + live MFA); you'll confirm it on first run. See
-> [`docs/TLIFE_RECON_FINDINGS.md`](docs/TLIFE_RECON_FINDINGS.md) for the full scheme.
+> **Status / heads-up on the login path.** The DAT self-provisioning
+> (`initRegistration` + `dat/v2/token`) and the request-signing crypto are **proven
+> live**. The interactive **sign-in** (password → T-Mobile verification → session
+> hand-off) is implemented but has **not** completed end-to-end yet — finishing the
+> verification outside the app is the open problem. Track the exact proven/unproven
+> status and current frontier in **[`docs/KNOWLEDGE_BASE.md`](docs/KNOWLEDGE_BASE.md)**;
+> deep specs are in [`docs/TLIFE_RECON_FINDINGS.md`](docs/TLIFE_RECON_FINDINGS.md)
+> (backend) and [`docs/TLIFE_SELFPROVISION_HANDOFF.md`](docs/TLIFE_SELFPROVISION_HANDOFF.md)
+> (crypto).
 
 ---
 
