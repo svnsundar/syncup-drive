@@ -15,8 +15,10 @@ from .api import SyncUpDriveAuthError, SyncUpDriveError
 from .const import (
     CONF_DAT,
     CONF_DAT_DEVICE_ID,
+    CONF_KYOBI_DEVICE_ID,
     CONF_ORIGINATOR_TOKEN,
     CONF_REFRESH_TOKEN,
+    CONF_SESSION_ID,
     CONF_SSO_SESSION_ID,
     CONF_TOKEN,
     DOMAIN,
@@ -35,6 +37,8 @@ _AUTH_PERSIST_KEYS: dict[str, str] = {
     "sso_session_id": CONF_SSO_SESSION_ID,
     "dat": CONF_DAT,
     "dat_device_id": CONF_DAT_DEVICE_ID,
+    "session_id": CONF_SESSION_ID,
+    "kyobi_device_id": CONF_KYOBI_DEVICE_ID,
 }
 
 

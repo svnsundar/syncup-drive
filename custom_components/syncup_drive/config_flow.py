@@ -47,6 +47,7 @@ from .const import (
     CONF_POP_PRIVATE_KEY,
     CONF_REDACT_COORDINATES,
     CONF_SCAN_INTERVAL,
+    CONF_SESSION_ID,
     CONF_SSO_SESSION_ID,
     CONF_TOKEN,
     CONF_USER_ID,
@@ -64,6 +65,7 @@ from .const import (
 from .tlife_auth import (
     RasLoginError,
     async_mint_id_token,
+    async_nas_app_auth,
     async_ras_login,
 )
 from .tlife_dat import DatProvisionError, DeviceKeyMaterial, self_provision_dat
@@ -74,6 +76,7 @@ _LOGGER = logging.getLogger(__name__)
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 CONF_REDIRECT_URL = "redirect_url"
+CONF_CAPTURED_SESSION = "captured_session"
 
 
 def _encode_signin_url(url: str) -> str:
@@ -159,20 +162,33 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Collect T-Mobile ID credentials and start automatic provisioning."""
+        """Set up from a captured session (preferred) or a T-Mobile ID password login.
+
+        The reliable path is to paste a verified session captured from a real T-Life
+        sign-in (the ``access_token`` JSON from the ``…?access_token=`` redirect, or the
+        ``sso_session_id``/``user_id``): HA self-provisions its own DAT and mints against
+        that session — no HA-side password or browser round-trip needed. A username +
+        password is still accepted (HA does the ``ras/v3/code`` login, then the MFA step).
+        """
         errors: dict[str, str] = {}
 
         if user_input is not None:
             username = (user_input.get(CONF_USERNAME) or "").strip()
             password = user_input.get(CONF_PASSWORD) or ""
+            captured = (user_input.get(CONF_CAPTURED_SESSION) or "").strip()
             scan_interval = int(
                 user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
             )
             name = (user_input.get(CONF_NAME) or DEFAULT_NAME).strip()
 
-            if not username or not password:
-                errors["base"] = "missing_credentials"
-            else:
+            if captured:
+                self._pending = {
+                    CONF_NAME: name,
+                    CONF_SCAN_INTERVAL: scan_interval,
+                    CONF_USERNAME: username,
+                }
+                return await self._async_seed_from_session(captured, errors)
+            if username and password:
                 await self.async_set_unique_id(username.lower())
                 self._abort_if_unique_id_configured()
                 self._pending = {
@@ -181,20 +197,83 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_USERNAME: username,
                 }
                 return await self._async_login(username, password, errors)
+            errors["base"] = "missing_credentials"
 
-        schema = vol.Schema(
+        return self.async_show_form(
+            step_id="user", data_schema=self._user_schema(), errors=errors
+        )
+
+    def _user_schema(self) -> vol.Schema:
+        """Entry schema: a captured session, or username + password."""
+        return vol.Schema(
             {
-                vol.Required(CONF_USERNAME, default=""): TextSelector(),
-                vol.Required(CONF_PASSWORD, default=""): _password_selector(),
+                vol.Optional(CONF_CAPTURED_SESSION, default=""): TextSelector(),
+                vol.Optional(CONF_USERNAME, default=""): TextSelector(),
+                vol.Optional(CONF_PASSWORD, default=""): _password_selector(),
                 vol.Optional(CONF_NAME, default=DEFAULT_NAME): TextSelector(),
                 vol.Optional(
                     CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL
                 ): _scan_interval_selector(),
             }
         )
-        return self.async_show_form(
-            step_id="user", data_schema=schema, errors=errors
+
+    async def _async_seed_from_session(
+        self, captured: str, errors: dict[str, str]
+    ) -> ConfigFlowResult:
+        """Provision HA's own DAT and mint directly from a pasted captured session."""
+        extracted = _extract_session_from_redirect(captured)
+        if extracted is None:
+            errors["base"] = "invalid_redirect"
+            return self._reshow(errors)
+        sso_session_id, user_id = extracted
+
+        await self.async_set_unique_id(
+            (self._pending.get(CONF_USERNAME) or user_id).lower()
         )
+        self._abort_if_unique_id_configured()
+
+        session = async_get_clientsession(self.hass)
+        key_material = self._load_or_generate_keys()
+        rsa_pem, dh_pem = key_material.to_pems()
+        try:
+            prov = await self_provision_dat(session, TLIFE_DAT_BASE_URL, key_material)
+            minted = await async_mint_id_token(
+                session,
+                TLIFE_DAT_BASE_URL,
+                dat=prov.dat,
+                device_id_b64=prov.device_id_b64,
+                user_id=user_id,
+                sso_session_id=sso_session_id,
+                rsa_private_key=key_material.rsa_private,
+            )
+            # Upgrade to the swk-attested token the SyncUP data API requires.
+            swk_token = await async_nas_app_auth(
+                session,
+                TLIFE_DAT_BASE_URL,
+                dat=prov.dat,
+                device_id_b64=prov.device_id_b64,
+                rsa_private_key=key_material.rsa_private,
+            )
+        except DatProvisionError as err:
+            _LOGGER.warning("SyncUP DRIVE device-key self-provisioning failed: %s", err)
+            errors["base"] = "cannot_connect"
+            return self._reshow(errors)
+        except (RuntimeError, ValueError) as err:
+            _LOGGER.warning("SyncUP DRIVE mint from captured session failed: %s", err)
+            errors["base"] = "mfa_incomplete"
+            return self._reshow(errors)
+
+        self._pending.update(
+            {
+                CONF_POP_PRIVATE_KEY: rsa_pem,
+                CONF_DH_PRIVATE_KEY: dh_pem,
+                CONF_DAT: prov.dat,
+                CONF_DAT_DEVICE_ID: prov.device_id_b64,
+                CONF_USER_ID: user_id,
+                CONF_SESSION_ID: minted.session_number or "",
+            }
+        )
+        return self._async_finalize(swk_token, minted.sso_session_id)
 
     # --- shared: provision + password login --------------------------------------
 
@@ -260,19 +339,7 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
     def _reshow(self, errors: dict[str, str]) -> ConfigFlowResult:
         """Re-show whichever entry step we are on (user or reauth) with errors."""
         step = "reauth_confirm" if self._reauth_entry is not None else "user"
-        if step == "reauth_confirm":
-            schema = self._reauth_schema()
-        else:
-            schema = vol.Schema(
-                {
-                    vol.Required(CONF_USERNAME, default=""): TextSelector(),
-                    vol.Required(CONF_PASSWORD, default=""): _password_selector(),
-                    vol.Optional(CONF_NAME, default=DEFAULT_NAME): TextSelector(),
-                    vol.Optional(
-                        CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL
-                    ): _scan_interval_selector(),
-                }
-            )
+        schema = self._reauth_schema() if step == "reauth_confirm" else self._user_schema()
         return self.async_show_form(step_id=step, data_schema=schema, errors=errors)
 
     # --- step 2: browser-assisted verification -----------------------------------
@@ -301,6 +368,10 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 sso_session_id, user_id = extracted
                 session = async_get_clientsession(self.hass)
                 try:
+                    rsa_private = DeviceKeyMaterial.from_pems(
+                        self._pending[CONF_POP_PRIVATE_KEY],
+                        self._pending[CONF_DH_PRIVATE_KEY],
+                    ).rsa_private
                     minted = await async_mint_id_token(
                         session,
                         TLIFE_DAT_BASE_URL,
@@ -308,10 +379,15 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                         device_id_b64=self._pending[CONF_DAT_DEVICE_ID],
                         user_id=user_id,
                         sso_session_id=sso_session_id,
-                        rsa_private_key=DeviceKeyMaterial.from_pems(
-                            self._pending[CONF_POP_PRIVATE_KEY],
-                            self._pending[CONF_DH_PRIVATE_KEY],
-                        ).rsa_private,
+                        rsa_private_key=rsa_private,
+                    )
+                    # Upgrade to the swk-attested token the SyncUP data API requires.
+                    swk_token = await async_nas_app_auth(
+                        session,
+                        TLIFE_DAT_BASE_URL,
+                        dat=self._pending[CONF_DAT],
+                        device_id_b64=self._pending[CONF_DAT_DEVICE_ID],
+                        rsa_private_key=rsa_private,
                     )
                 except (RuntimeError, ValueError) as err:
                     _LOGGER.warning(
@@ -321,7 +397,8 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 else:
                     # Use the verified identity for the stored entry.
                     self._pending[CONF_USER_ID] = user_id
-                    return self._async_finalize(minted.id_token, minted.sso_session_id)
+                    self._pending[CONF_SESSION_ID] = minted.session_number or ""
+                    return self._async_finalize(swk_token, minted.sso_session_id)
 
         schema = vol.Schema({vol.Required(CONF_REDIRECT_URL, default=""): TextSelector()})
         return self.async_show_form(
@@ -347,6 +424,7 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
             CONF_USER_ID: self._pending[CONF_USER_ID],
             CONF_SSO_SESSION_ID: sso_session_id,
+            CONF_SESSION_ID: self._pending.get(CONF_SESSION_ID, ""),
             CONF_TOKEN: id_token,
             CONF_ORIGINATOR_TOKEN: id_token,
             CONF_POP_PRIVATE_KEY: self._pending[CONF_POP_PRIVATE_KEY],

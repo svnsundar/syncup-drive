@@ -720,16 +720,21 @@ class FakeHTTPResponse:
         status: int = 200,
         json_data: Any = None,
         json_error: Exception | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.status = status
         self._json_data = json_data
         self._json_error = json_error
+        self.headers = headers or {}
 
     async def __aenter__(self) -> FakeHTTPResponse:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         return None
+
+    async def read(self) -> bytes:
+        return b""
 
     async def json(self, content_type: str | None = None) -> Any:
         if self._json_error is not None:

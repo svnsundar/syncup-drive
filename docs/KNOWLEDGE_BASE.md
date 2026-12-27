@@ -251,10 +251,50 @@ a **SyncUP-API PoP** (base64url, `hash:"Base64"`). The integration currently pol
 
 `tlife.py`'s `map_dashboard` reads `data.syncupResponse.items[]` + `.devices[]`; a DRIVE
 thing (`thingType == "DRIVE"`) maps to a vehicle (location, battery mV→V, fuel %, parked/
-ignition/engine status flags via the `has*` presence flags). **Open precision item:** the
-POST PoP `ehts` in `pop.py` appends `http-method;uri;body`, but the captured POST
-(`fetch/dashboard`) signs `http-method;body` with **no `uri`**; the integration's data
-POST has never been exercised live, so this ordering is unverified against the wire.
+ignition/engine status flags via the `has*` presence flags).
+
+### 8a. What a working data call actually needs (2026-12-26, from live tries)
+
+A live end-to-end attempt (self-provision → mint → poll, driven through the real
+`TLifeApiClient`) got as far as the dashboard and surfaced the real requirements. These
+are now **implemented and the PoP/ehts are byte-verified** against the capture:
+
+- **PoP trailer (fixed):** POST signs `…;http-method;body` (no `uri`); GET signs
+  `…;http-method;uri` (no body). `pop.DEFAULT_EHTS_FIELDS` is the dashboard/thingsById set
+  (minus the trailer, which the signer appends). Byte-reproduced from the capture.
+- **App-identity headers (baked):** `Syncup-Product:DRIVE`, `app-version`, `build-number`,
+  `channel-id:APP`, `application-id/app-name/origin-application-id:TLIFE`, `device-model`,
+  `user-agent:okhttp/4.12.0`, **`token-type-loa:loa2`** (data calls; the ras mint uses
+  loa0), etc. — `tlife._COMMON_APP_HEADERS`. Forge-able, like `RAS_DEVICE_META`.
+- **`session-id`** = the `ras/v3/token` **`session_number` response header** (rolls each
+  mint; captured in `IdTokenResult.session_number`, stored in `CONF_SESSION_ID`).
+- **`x-kyobi-deviceid`** = client-generated 16-hex, stable per entry (`CONF_KYOBI_DEVICE_ID`).
+- **`x-kyobi-participantkey`** = response header of a **profile bootstrap** call,
+  `POST profile/v2/fetch/profile` (body `{"additionalProductNames":["CX_EDGE_UNIVERSAL_ID"],
+  "ageSignal":"NA"}`), which uses its own `ehts` (`tlife.PROFILE_EHTS`) — no Syncup-Product,
+  adds the `x-kyobi-*` identity set + `x-kyobi-childsessionid`.
+
+### 8b. The `swk` upgrade — the data-layer frontier (NOT yet complete)
+
+**The SyncUP gateway rejects (401) the raw `ras/v3/token` id_token.** The data calls use a
+**device-key-attested** id_token whose `amr` includes **`swk`**, minted by a further call:
+
+- `POST brass.account.t-mobile.com/nas/v1/app/auth`, authed by the **DAT** (not an
+  id_token), PoP = **SyncUP-API flavour** (base64url `edts`, `hash:"Base64"` — *not* the hex
+  DatPop), `ehts` = `RAS_POP_EHTS` with `http-method` before `body` (`tlife_auth.NAS_POP_EHTS`,
+  byte-verified). Response `data.idTokens[0]["id_token.direct"]` is the `swk` token.
+- Its body needs, beyond app/device/oauthParams (`amr:"swkr swk"`): `device.cnf` (our PoP
+  public PEM), `device.deviceAuthPublicKey` (a **2nd generated RSA key**),
+  `device.deviceAssertion` (a **PS256** JWT, `iss:"ASDK"`, signed by the device-auth key over
+  `{iat,exp,msisdn,user_id,device_id,client_id:"TWorld",cnf}`), `user.sessionJWT` (from the
+  **ras/v3/token response body**), and `user.accountPicker.ban` + `msisdn` (from
+  **ras/v3/getProfile**).
+
+`tlife_auth.async_nas_app_auth` builds the call + correct PoP but **sends an incomplete
+body** (the device-attestation + sessionJWT + ban fields above are not wired yet), so the
+live call is still rejected. Implementing those — a device-auth keypair, the PS256
+assertion, capturing `sessionJWT`, and a `ras/v3/getProfile` call for ban/msisdn — is the
+remaining work for a working data poll. All are headless-reachable (no browser).
 
 ---
 
@@ -281,7 +321,10 @@ POST has never been exercised live, so this ordering is unverified against the w
 - Any **fully HA/user-only end-to-end login** (no instrumented app). The 2FA still had to
   be completed in the patched app's webview; the browser-assisted paste (shipped design)
   bounced in a real browser.
-- The integration's **data-layer** calls against the live API.
+- The integration's **data-layer** calls against the live API. Partially built + live-tried
+  (2026-12-26): mint → session-id → profile bootstrap all run, PoP/ehts byte-verified, but
+  the dashboard/profile need the **`swk`-upgraded** id_token (§8b), whose `nas/v1/app/auth`
+  body is not fully wired yet — so no live vehicle poll has succeeded. §8b is the frontier.
 
 **Decisive open questions (in priority order):**
 1. **ANSWERED YES (2026-12-26): a phone-captured verified `sso_session_id` mints an

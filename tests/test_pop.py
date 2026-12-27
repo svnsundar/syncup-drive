@@ -112,8 +112,26 @@ def test_sign_appends_synthetic_fields_when_missing():
     assert ehts[-2:] == ["http-method", "uri"]
 
 
-def test_default_ehts_fields_end_with_method_and_uri():
-    assert DEFAULT_EHTS_FIELDS[-2:] == ("http-method", "uri")
+def test_default_ehts_fields_have_no_synthetic_trailer():
+    # The synthetic trailer is appended by sign() per method/body, not baked in.
+    assert DEFAULT_EHTS_FIELDS[-1] == "token-type-loa"
+    assert "http-method" not in DEFAULT_EHTS_FIELDS
+    assert "uri" not in DEFAULT_EHTS_FIELDS
+    assert "body" not in DEFAULT_EHTS_FIELDS
+
+
+def test_sign_trailer_is_body_for_post_and_uri_for_get():
+    signer = PopSigner.generate()
+    # POST (has a body) signs http-method;body, NOT uri (matches fetch/dashboard).
+    post = _decode_segment(
+        signer.sign("POST", "/d", {}, body='{"x":1}'), 1
+    )["ehts"].split(";")
+    assert post[-2:] == ["http-method", "body"]
+    assert "uri" not in post
+    # GET (no body) signs http-method;uri, NOT body (matches fetch/thingsById).
+    get = _decode_segment(signer.sign("GET", "/d", {}), 1)["ehts"].split(";")
+    assert get[-2:] == ["http-method", "uri"]
+    assert "body" not in get
 
 
 def test_pem_roundtrip_preserves_pop_public_key():

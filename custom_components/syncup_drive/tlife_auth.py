@@ -102,6 +102,56 @@ RAS_POP_EHTS: tuple[str, ...] = (
 RAS_POP_TTL_SECONDS = 3600
 TOKEN_TYPE_LOA = "loa0"
 
+# nas/v1/app/auth upgrades the base id_token to a device-key-attested one
+# (``amr`` gains ``swk``), which is what the SyncUP data gateway requires — the raw
+# ras/v3/token id_token (no ``swk``) is rejected 401 on profile/dashboard. It is authed
+# by the DAT (authorization/x-auth-originator), after the ras sso mint has bound the DAT
+# to the session. Its PoP is the SyncUP-API flavour (base64url ``edts``, ``hash:"Base64"``
+# header — NOT the brass hex DatPop), signed by :class:`pop.PopSigner`. The ehts is
+# RAS_POP_EHTS with ``http-method`` inserted before ``body``, verified against the capture.
+NAS_APP_AUTH_PATH = "nas/v1/app/auth"
+NAS_POP_EHTS: tuple[str, ...] = (*RAS_POP_EHTS[:-1], "http-method", "body")
+# oauthParams ``amr`` requesting the software-key upgrade, verbatim from the capture.
+NAS_AMR = "swkr swk"
+# app/device blocks for the nas body (forge-able app-identity constants, like
+# RAS_DEVICE_META; signed into the DatPop body, so sent exactly as constructed).
+NAS_APP_META: dict[str, Any] = {
+    "applicationId": "ASDK 2.0",
+    "appMode": "foreground",
+    "apiVersion": "1.1.0",
+    "asdkVersion": "11.21.5",
+    "appVersion": "12.6.1",
+    "appBuild": "12.6.1",
+    "os": "Android",
+    "appPackageId": "com.tmobile.tuesdays",
+    "sdkName": "asdk",
+    "sdkVersion": "11.21.5",
+    "osVersion": "37",
+}
+NAS_DEVICE_META: dict[str, Any] = {
+    "model": "Pixel 7",
+    "os": "Android",
+    "osVersion": "17",
+    "sdkVersion": "11.21.5",
+    "appVersion": "12.6.1",
+    "appPackageId": "com.tmobile.tuesdays",
+    "lang": "en",
+    "sdkName": "asdk",
+    "deviceName": "panther",
+    "make": "Google",
+    "network": "Wifi",
+    "type": "Mobile",
+    "deviceOem": "Google",
+    "devicePermissionPush": "yes",
+    "devicePermissionLocation": "yes",
+    "devicePermissionBio": "true",
+    "deviceOs": "Android",
+    "deviceOsVersion": "37",
+    "deviceLanguage": "en",
+    "appBuild": "12.6.1",
+    "deviceModel": "Pixel 7",
+}
+
 # The ras/v3/token ``device`` object uses a DIFFERENT (snake_case) schema than the
 # DAT endpoints' camelCase block — verbatim from the capture. Sending the camelCase
 # DAT block here means the server can't read ``device_id``/``x_device_id`` and the
@@ -299,6 +349,9 @@ class IdTokenResult:
     id_token: str
     sso_session_id: str
     expires_at: float | None
+    # The ``session_number`` response header, used as the ``session-id`` header
+    # (PoP-signed) on every SyncUP data call. None if the server omitted it.
+    session_number: str | None = None
 
 
 async def async_mint_id_token(
@@ -349,6 +402,11 @@ async def async_mint_id_token(
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as response:
             status = response.status
+            # The session handle for SyncUP data calls rides in a response HEADER.
+            resp_headers = getattr(response, "headers", None) or {}
+            session_number = resp_headers.get("session_number") or resp_headers.get(
+                "session-number"
+            )
             payload = await response.json(content_type=None)
     except TimeoutError as err:
         raise RuntimeError("Timed out minting id_token via ras/v3/token") from err
@@ -362,7 +420,116 @@ async def async_mint_id_token(
         id_token=id_token,
         sso_session_id=extract_sso_session(payload) or sso_session_id,
         expires_at=decode_jwt_exp(id_token),
+        session_number=session_number,
     )
+
+
+def extract_nas_id_token(payload: Any) -> str | None:
+    """Return ``data.idTokens[0]["id_token.direct"]`` from a ``nas/v1/app/auth`` reply.
+
+    Note the nas response nests under ``data`` and uses camelCase ``idTokens`` (the
+    ras/v3/token response uses top-level ``id_tokens``).
+    """
+    if isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, dict):
+            tokens = data.get("idTokens")
+            if isinstance(tokens, list):
+                for item in tokens:
+                    if isinstance(item, dict):
+                        value = item.get("id_token.direct") or item.get("id_token")
+                        if isinstance(value, str) and value:
+                            return value
+    return None
+
+
+async def async_nas_app_auth(
+    session: Any,
+    dat_base_url: str,
+    *,
+    dat: str,
+    device_id_b64: str,
+    rsa_private_key: Any,
+    scope: str = DEFAULT_SCOPE,
+    client_id: str = "TWorld",
+    timeout: float = 15.0,
+) -> str:
+    """Upgrade to the device-key-attested (``swk``) id_token the SyncUP API requires.
+
+    Call AFTER :func:`async_mint_id_token` has bound the self-provisioned DAT to the
+    session. Authed by the DAT + the SyncUP-flavour PoP (``NAS_POP_EHTS``); returns the
+    ``swk`` id_token (``amr`` includes ``swk``) used as the SyncUP ``authorization`` — the
+    raw ras/v3/token token (no ``swk``) is rejected 401 on the profile/dashboard calls.
+
+    INCOMPLETE — the ``swk`` upgrade's device-attestation inputs are not yet wired (see
+    KNOWLEDGE_BASE §8 "swk upgrade"). The captured body also carries, under ``device``,
+    ``cnf`` (our PoP public key), ``deviceAuthPublicKey`` (a 2nd generated RSA key) and
+    ``deviceAssertion`` (a PS256 JWT, ``iss:"ASDK"``, signed by that device-auth key over
+    ``{msisdn,user_id,device_id,client_id,cnf}``), and under ``user`` the ``sessionJWT``
+    (from the ras/v3/token response) and ``accountPicker.ban`` + ``msisdn`` (from
+    ras/v3/getProfile). Until those are added, the live gateway rejects this call.
+    """
+    import aiohttp
+
+    trans_id = str(uuid.uuid4())
+    body_obj = {
+        "transId": trans_id,
+        "oauthParams": {
+            "clientId": client_id,
+            "responseType": "code",
+            "redirectUri": "https://localhost",
+            "scope": scope,
+            "state": "false",
+            "accessType": "offline",
+            "channelId": client_id,
+            "display": "sdk",
+            "approvalPrompt": "auto",
+            "responseSelection": "id_token.direct",
+            "reAuth": "auto",
+            "amr": NAS_AMR,
+        },
+        "app": {
+            **NAS_APP_META,
+            "activityId": str(uuid.uuid4()),
+            "timestamp": str(int(time.time() * 1000)),
+            "appMainCycleId": str(uuid.uuid4()),
+            "appChildCycleId": str(uuid.uuid4()),
+        },
+        "device": {**NAS_DEVICE_META, "deviceId": device_id_b64},
+    }
+    body_str = json.dumps(body_obj, separators=(",", ":"))
+
+    headers = _ras_headers(device_id_b64, dat, trans_id=trans_id)
+    # nas uses the SyncUP-API PoP (base64url edts, hash:"Base64"), not the hex DatPop.
+    from .pop import PopSigner
+
+    headers["x-authorization"] = PopSigner(rsa_private_key).sign(
+        "POST",
+        "/" + NAS_APP_AUTH_PATH,
+        headers,
+        body=body_str,
+        ehts_fields=list(NAS_POP_EHTS),
+    )
+
+    url = dat_base_url.rstrip("/") + "/" + NAS_APP_AUTH_PATH
+    try:
+        async with session.post(
+            url,
+            data=body_str,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as response:
+            status = response.status
+            payload = await response.json(content_type=None)
+    except TimeoutError as err:
+        raise RuntimeError("Timed out upgrading id_token via nas/v1/app/auth") from err
+
+    id_token = extract_nas_id_token(payload)
+    if status != 200 or not id_token:
+        raise RuntimeError(
+            f"nas/v1/app/auth swk upgrade failed (HTTP {status}): {_response_detail(payload)}"
+        )
+    return id_token
 
 
 class RasLoginError(Exception):

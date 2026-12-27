@@ -197,6 +197,7 @@ async def test_tlife_pop_headless_self_refresh_end_to_end():
     km = T.DeviceKeyMaterial.generate()
     rsa_pem, dh_pem = km.to_pems()
     id_token = _jwt(1700003600)
+    swk_token = _jwt(1700007200)  # the nas/v1/app/auth upgrade output (what data calls use)
 
     def _seg(obj):
         return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
@@ -253,6 +254,14 @@ async def test_tlife_pop_headless_self_refresh_end_to_end():
                     "id_tokens": [{"id_token.direct": id_token}],
                     "sso_session_id": "rolled",
                 })
+            if url.endswith("/nas/v1/app/auth"):
+                assert kw.get("data") is not None and kw.get("json") is None
+                assert kw["headers"]["authorization"].count(".") == 2  # the DAT
+                assert kw["headers"]["x-authorization"]  # DatPop (incl. http-method)
+                return _Resp(200, {
+                    "status": 200,
+                    "data": {"idTokens": [{"id_token.direct": swk_token}]},
+                })
             raise AssertionError(url)
 
     cfg = AuthConfig(
@@ -272,11 +281,12 @@ async def test_tlife_pop_headless_self_refresh_end_to_end():
     assert mgr._can_self_refresh is True
 
     token = await mgr.async_get_access_token(_CombinedBrass())
-    assert token == id_token
-    assert cfg.token == id_token
+    # The manager returns the nas-upgraded (swk) token, not the raw ras/v3/token mint.
+    assert token == swk_token
+    assert cfg.token == swk_token
     assert cfg.dat and cfg.dat_device_id  # DAT self-provisioned + device id recorded
     assert cfg.sso_session_id == "rolled"  # rolled sso stored
-    assert persisted["token"] == id_token
+    assert persisted["token"] == swk_token
     assert persisted["sso_session_id"] == "rolled"
     assert "dat" in persisted
 

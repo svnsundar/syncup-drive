@@ -108,6 +108,13 @@ def _patch_login(monkeypatch, result: RasLoginResult | Exception) -> None:
     monkeypatch.setattr(cf, "async_ras_login", _fake_login)
 
 
+def _patch_nas(monkeypatch, token: str = "swk-tok") -> None:
+    async def _fake_nas(session, base, **kwargs):
+        return token
+
+    monkeypatch.setattr(cf, "async_nas_app_auth", _fake_nas)
+
+
 class TestConfigFlow:
     def test_user_step_shows_form(self, hass) -> None:
         flow = _make_flow(hass)
@@ -212,10 +219,12 @@ class TestConfigFlow:
             )
 
         monkeypatch.setattr(cf, "async_mint_id_token", _fake_mint)
+        _patch_nas(monkeypatch, token="swk-tok-2")
         redirect = _redirect_url(sso="verified-sso", user_id="uid:U-99")
         done = asyncio.run(flow.async_step_mfa({CONF_REDIRECT_URL: redirect}))
         assert done["type"] == "create_entry"
-        assert done["data"][CONF_TOKEN] == "id-tok-2"
+        # The stored token is the nas-upgraded (swk) token, not the raw mint output.
+        assert done["data"][CONF_TOKEN] == "swk-tok-2"
         assert done["data"][CONF_SSO_SESSION_ID] == "rolled"
         # The verified identity from the pasted redirect is used (uid: stripped).
         assert done["data"][CONF_USER_ID] == "U-99"

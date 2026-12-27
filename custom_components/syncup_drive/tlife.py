@@ -18,6 +18,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from .const import TLIFE_EP_PROFILE, TLIFE_PROFILE_BODY
 from .models import (
     VehicleLocation,
     VehicleState,
@@ -39,6 +40,72 @@ _IGNITION_ON_STATUSES = frozenset(
 _PARKED_STATUSES = frozenset({"PARKED", "OFF", "IDLE", "STOPPED"})
 _LOW_BATTERY_STATUSES = frozenset({"LOW", "CRITICAL", "WEAK", "DEAD", "UNHEALTHY"})
 _ENGINE_OK_STATUSES = frozenset({"NO_PROBLEMS", "HEALTHY", "OK", "GOOD", "NORMAL"})
+
+# SyncUP data-call token-type level-of-assurance (data calls use loa2; the ras/v3
+# login/mint uses loa0 — see tlife_auth.TOKEN_TYPE_LOA).
+TOKEN_TYPE_LOA_DATA = "loa2"
+
+# fetch/dashboard request body, verbatim shape from the 12.6.1 capture. Signed into the
+# PoP ``body`` digest, so it must be sent byte-for-byte as signed. ``syncupRefresh`` asks
+# the backend to refresh the DRIVE data on this poll.
+DASHBOARD_BODY = (
+    '{"isSyncupUser":true,"refresh":{"hsiRefresh":false,"storeRefresh":false,'
+    '"syncupRefresh":true},"storeDistance":15.0}'
+)
+
+# App-identity headers common to the SyncUP data calls. Constants lifted verbatim from
+# a T-Life 12.6.1 capture; they identify the app build, not the account, and are
+# forge-able (like tlife_auth.RAS_DEVICE_META). Per-request ids come from
+# ``dynamic_request_headers``; auth/session headers are added per call.
+_COMMON_APP_HEADERS: dict[str, str] = {
+    "Accept-Language": "en",
+    "app-version": "12.6.1",
+    "build-number": "164849",
+    "device-oem": "Google",
+    "device-model": "Pixel 7",
+    "device-os": "android",
+    "device-os-version": "37",
+    "os-language": "en",
+    "timezone": "EST",
+    "channel-id": "APP",
+    "origin-application-id": "TLIFE",
+    "application-id": "TLIFE",
+    "app-name": "TLIFE",
+    "x-kyobi-appmode": "foreground",
+    "engagement-type": "unassisted",
+    "user-agent": "okhttp/4.12.0",
+    "content-type": "application/json; charset=UTF-8",
+    "accept-encoding": "gzip",
+}
+
+# Extra x-kyobi-* identity headers the profile bootstrap carries (and PoP-signs).
+_PROFILE_KYOBI_HEADERS: dict[str, str] = {
+    "x-kyobi-platform": "android",
+    "x-kyobi-appversion": "12.6.1",
+    "x-kyobi-devicescale": "xhdpi",
+    "x-kyobi-osversion": "17",
+    "x-kyobi-device": "Google Pixel 7",
+    "x-kyobi-location": "granted",
+    "x-kyobi-push": "granted",
+    "x-kyobi-activityid": "10607",
+    "x-kyobi-build": "164849",
+}
+
+# ehts for the profile bootstrap PoP (header-name list, WITHOUT the synthetic trailer;
+# the signer appends ``http-method;body`` for this POST). Captured from 12.6.1; note it
+# differs from the dashboard set (pop.DEFAULT_EHTS_FIELDS): no Syncup-Product / no
+# x-kyobi-participantkey, plus the x-kyobi-* identity set and x-kyobi-childsessionid.
+PROFILE_EHTS: tuple[str, ...] = (
+    "x-api-call", "service-transaction-id", "activity-id", "Accept-Language",
+    "app-version", "build-number", "device-oem", "device-model", "device-os",
+    "device-os-version", "os-language", "timezone", "timestamp", "channel-id",
+    "origin-application-id", "application-id", "app-name", "interaction-id",
+    "x-kyobi-appmode", "x-kyobi-deviceid", "X-Annotations", "syncup_trace_id",
+    "x-kyobi-platform", "x-kyobi-appversion", "x-kyobi-devicescale", "x-kyobi-osversion",
+    "x-kyobi-device", "x-kyobi-location", "x-kyobi-push", "x-kyobi-activityid",
+    "x-kyobi-build", "x-kyobi-childsessionid", "engagement-type", "authorization",
+    "x-auth-originator", "session-id", "token-type-loa",
+)
 
 
 def epoch_ms_to_iso(value: Any) -> str | None:
@@ -225,21 +292,120 @@ class TLifeApiClient:
         self._static_headers = dict(static_headers or {})
         self._timeout = timeout
         self._verify_ssl = verify_ssl
+        self._kyobi_device_id: str | None = None
 
-    async def async_fetch_vehicles(self) -> dict[str, VehicleState]:
-        """Fetch the dashboard and return mapped vehicle states."""
-        from .api import SyncUpDriveConnectionError, SyncUpDriveMappingError
+    # ---- header assembly (values + ehts must agree; see pop.py) ------------------
 
-        url = self._base_url + self._endpoint
-        body = "{}"
-        headers = {
-            "Accept": "application/json",
-            "content-type": "application/json; charset=utf-8",
+    def _common_headers(self) -> dict[str, str]:
+        """App-identity + fresh per-request headers shared by SyncUP data calls."""
+        return {
+            **_COMMON_APP_HEADERS,
             **self._static_headers,
             **dynamic_request_headers(),
         }
+
+    def _dashboard_headers(self, participant_key: str) -> dict[str, str]:
+        """Full header set for ``fetch/dashboard`` (matches pop.DEFAULT_EHTS_FIELDS)."""
+        headers = self._common_headers()
+        headers["Syncup-Product"] = "DRIVE"
+        headers["X-Annotations"] = "POST"
+        headers["x-api-call"] = "Connect"
+        headers["token-type-loa"] = TOKEN_TYPE_LOA_DATA
+        headers["session-id"] = self._auth.syncup_session_id or ""
+        headers["x-kyobi-deviceid"] = self._kyobi_device_id or ""
+        if participant_key:
+            headers["x-kyobi-participantkey"] = participant_key
+        headers.update(self._auth.get_headers())  # authorization / x-auth-originator
+        return headers
+
+    def _profile_headers(self) -> dict[str, str]:
+        """Full header set for the ``profile/v2/fetch/profile`` bootstrap (PROFILE_EHTS)."""
+        headers = self._common_headers()
+        headers.update(_PROFILE_KYOBI_HEADERS)
+        headers["X-Annotations"] = "vgh0, POST"
+        headers["x-api-call"] = "DefaultUseCase"
+        headers["token-type-loa"] = TOKEN_TYPE_LOA_DATA
+        headers["session-id"] = self._auth.syncup_session_id or ""
+        headers["x-kyobi-deviceid"] = self._kyobi_device_id or ""
+        headers["x-kyobi-childsessionid"] = str(uuid.uuid4())
+        headers.update(self._auth.get_headers())  # authorization / x-auth-originator
+        return headers
+
+    async def _async_ensure_participant_key(self) -> str:
+        """Return the ``x-kyobi-participantkey``, fetching it via the profile call once.
+
+        Cached in the auth manager for the life of the session; the auth manager drops
+        it whenever the id_token (and ``session-id``) rolls, so it is refetched against
+        the fresh session automatically.
+        """
+        existing = self._auth.participant_key
+        if existing:
+            return existing
+        key = await self._async_fetch_participant_key()
+        if key:
+            await self._auth.store_participant_key(key)
+        return key or ""
+
+    async def _async_fetch_participant_key(self) -> str | None:
+        """POST the profile bootstrap and read the ``x-kyobi-participantkey`` header."""
+        from .api import SyncUpDriveConnectionError
+
+        url = self._base_url + TLIFE_EP_PROFILE
+        body = TLIFE_PROFILE_BODY
+        headers = self._profile_headers()
+        pop = self._auth.build_pop_header(
+            "POST", "/" + TLIFE_EP_PROFILE, headers, body=body, ehts_fields=PROFILE_EHTS
+        )
+        if pop:
+            headers["x-authorization"] = pop
+
+        request_kwargs: dict[str, Any] = {"headers": headers, "data": body}
+        if aiohttp is not None:
+            request_kwargs["timeout"] = aiohttp.ClientTimeout(total=self._timeout)
+            if not self._verify_ssl:
+                request_kwargs["ssl"] = False
+        try:
+            async with self._session.post(url, **request_kwargs) as response:
+                resp_headers = getattr(response, "headers", None) or {}
+                participant_key = resp_headers.get("x-kyobi-participantkey")
+                reader = getattr(response, "read", None)
+                if callable(reader):
+                    await reader()  # drain the body so the connection is reusable
+                status = response.status
+        except TimeoutError as err:
+            raise SyncUpDriveConnectionError("T-Life profile bootstrap timed out") from err
+        except Exception as err:
+            if aiohttp is not None and isinstance(err, aiohttp.ClientError):
+                raise SyncUpDriveConnectionError(
+                    f"T-Life profile bootstrap network error: {err}"
+                ) from err
+            raise SyncUpDriveConnectionError(
+                f"Unexpected T-Life profile bootstrap error: {err}"
+            ) from err
+        if status in {401, 403}:
+            from .api import SyncUpDriveAuthError
+
+            raise SyncUpDriveAuthError(
+                f"T-Life profile bootstrap authentication failed (HTTP {status})"
+            )
+        return participant_key
+
+    async def async_fetch_vehicles(self) -> dict[str, VehicleState]:
+        """Fetch the dashboard and return mapped vehicle states.
+
+        Order matters: ensure a live id_token (the auth manager mints/renews it and
+        captures the rolling ``session-id``), ensure our ``x-kyobi-deviceid`` and the
+        profile ``x-kyobi-participantkey``, then sign and POST the dashboard.
+        """
+        from .api import SyncUpDriveConnectionError, SyncUpDriveMappingError
+
         await self._auth.async_get_access_token(self._session)
-        headers.update(self._auth.get_headers())
+        self._kyobi_device_id = await self._auth.ensure_kyobi_device_id()
+        participant_key = await self._async_ensure_participant_key()
+
+        url = self._base_url + self._endpoint
+        body = DASHBOARD_BODY
+        headers = self._dashboard_headers(participant_key)
         pop = self._auth.build_pop_header("POST", "/" + self._endpoint, headers, body=body)
         if pop:
             headers["x-authorization"] = pop
