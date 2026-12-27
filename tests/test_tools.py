@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from custom_components.syncup_drive.api import parse_endpoint_profile
-from tools import har_to_adapter, mitm_syncup_capture
+from tools import har_to_adapter, mint_id_token_probe, mitm_syncup_capture
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -196,3 +196,99 @@ class TestHarToAdapterAndHaCoreCompat:
         ha_vehicles = parse_endpoint_profile(profile, SYNTHETIC_VEHICLE_RESPONSE)
         assert len(ha_vehicles) == 1
         assert ha_vehicles[0].vehicle_id == "veh-101"
+
+
+class TestMintIdTokenProbe:
+    """The isolated ras/v3/token id_token mint probe (tools/mint_id_token_probe.py)."""
+
+    def test_self_test_in_process(self) -> None:
+        assert mint_id_token_probe.main(["--self-test"]) == 0
+
+    def test_self_test_flag_standalone(self) -> None:
+        # Runs the script in a fresh interpreter: proves it loads the integration's
+        # leaf modules without the Home Assistant stack installed.
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "mint_id_token_probe.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "self-test OK" in res.stdout
+
+    def test_find_device_material_digs_out_fields(self) -> None:
+        doc = {
+            "data": {
+                "entries": [
+                    {"domain": "other", "data": {"nope": 1}},
+                    {
+                        "data": {
+                            "pop_private_key": "RSA",
+                            "dh_private_key": "DH",
+                            "dat": "DAT",
+                            "dat_device_id": "DEV",
+                            "user_id": "U-7",
+                            "sso_session_id": "SSO",
+                            "token": "ignored",
+                        }
+                    },
+                ]
+            }
+        }
+        found = mint_id_token_probe.find_device_material(doc)
+        assert found["dat"] == "DAT"
+        assert found["user_id"] == "U-7"
+        assert "token" not in found
+
+    def test_redact_never_leaks_secret(self) -> None:
+        red = mint_id_token_probe._redact("topsecrettoken")
+        assert "topsecrettoken" not in red
+        assert "fp:" in red and "len=14" in red
+        assert "secret" not in mint_id_token_probe._redact("topsecrettoken", keep=0)
+        assert mint_id_token_probe._redact(None) == "(none)"
+
+    async def test_mint_from_material_against_fake_server(
+        self, fake_session_cls, fake_response_cls
+    ) -> None:
+        import base64
+
+        def _jwt(exp: int) -> str:
+            def seg(obj: dict) -> str:
+                return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+            return f"{seg({'alg': 'RS256'})}.{seg({'exp': exp})}.sig"
+
+        minted = _jwt(4102444800)
+        session = fake_session_cls(
+            [
+                fake_response_cls(
+                    status=200,
+                    json_data={
+                        "id_tokens": [{"id_token.direct": minted}],
+                        "sso_session_id": "SSO-ROLLED",
+                    },
+                )
+            ]
+        )
+        keys = mint_id_token_probe.DeviceKeyMaterial.generate()
+        rsa_pem, dh_pem = keys.to_pems()
+        material = {
+            "pop_private_key": rsa_pem,
+            "dh_private_key": dh_pem,
+            "dat": "FAKE_DAT",
+            "dat_device_id": "DEV",
+            "user_id": "U-9",
+            "sso_session_id": "SSO-9",
+        }
+
+        result = await mint_id_token_probe.mint_from_material(
+            session, material, base_url="https://example.invalid/"
+        )
+        assert result["ok"] is True
+        assert result["id_token"] == minted
+        assert result["sso_session_id"] == "SSO-ROLLED"
+        assert result["sso_rolled"] is True
+        assert result["id_token_ttl_seconds"] > 0
+        method, url, kwargs = session.calls[0]
+        assert method == "POST"
+        assert url.endswith("/ras/v3/token")
+        assert kwargs["headers"].get("x-authorization")
