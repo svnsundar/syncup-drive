@@ -291,17 +291,22 @@ def test_ras_device_is_snake_case_with_device_ids():
     assert "deviceId" not in dev and "deviceModel" not in dev  # no camelCase leakage
 
 
-async def test_async_ras_login_sends_snake_case_device_and_detects_mfa(
+async def test_async_ras_login_posts_code_endpoint_and_detects_mfa(
     fake_session_cls, fake_response_cls
 ):
     import json as _json
 
+    jwt = pytest.importorskip("jwt")
     pytest.importorskip("cryptography")
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    from custom_components.syncup_drive.tlife_auth import async_ras_login
+    from custom_components.syncup_drive.tlife_auth import (
+        RAS_CODE_POP_EHTS,
+        async_ras_login,
+    )
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    dat = _jwt(2000000000)
     session = fake_session_cls(
         [
             fake_response_cls(
@@ -321,7 +326,7 @@ async def test_async_ras_login_sends_snake_case_device_and_detects_mfa(
         "https://brass.example",
         username="5555550100",
         password="pw",
-        dat=_jwt(2000000000),
+        dat=dat,
         device_id_b64="dev-id",
         rsa_private_key=key,
     )
@@ -331,10 +336,20 @@ async def test_async_ras_login_sends_snake_case_device_and_detects_mfa(
     assert result.user_id == "U-9"
 
     _method, url, kwargs = session.calls[0]
-    assert url.endswith("/ras/v3/token")
+    # First-factor password login hits ras/v3/code, NOT the ras/v3/token exchange.
+    assert url.endswith("/ras/v3/code")
     assert "data" in kwargs and "json" not in kwargs  # raw body so DatPop matches
     body = _json.loads(kwargs["data"])
     assert body["web_session"] is False  # password login uses web_session=False
-    assert body["device"]["device_id"] == "dev-id"
-    assert body["device"]["x_device_id"] == "dev-id"
-    assert "deviceId" not in body["device"]
+    assert body["platform"] == "android 13"
+    assert "device" not in body  # the ras/v3/code body carries no device object
+
+    # The PoP signs exactly the four request headers it is sent with, plus the body.
+    hdrs = kwargs["headers"]
+    assert hdrs["content-type"] == "application/json; charset=utf-8"
+    assert hdrs["accept-language"] == "en-US"
+    assert hdrs["x-device-id"] == "dev-id"
+    assert hdrs["authorization"] == dat
+    assert "token-type-loa" not in hdrs  # not sent on the code call
+    claims = jwt.decode(hdrs["x-authorization"], options={"verify_signature": False})
+    assert claims["ehts"] == ";".join(RAS_CODE_POP_EHTS)

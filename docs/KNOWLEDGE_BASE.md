@@ -1,0 +1,346 @@
+# SyncUP DRIVE (T-Life) — Project Knowledge Base
+
+> **Read this first.** This is the single, authoritative, pick-up-cold record for the
+> project. It supersedes the three overlapping notes that earlier sessions each wrote
+> separately (`AGENT_MEMORY.md`, `PROJECT_MEMORY.md`, `TLIFE_KNOWLEDGE_BASE.md`, now
+> removed). Deep specs live in two companion docs this one links to:
+> [`TLIFE_RECON_FINDINGS.md`](TLIFE_RECON_FINDINGS.md) (backend hosts, endpoints, call
+> shapes) and [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md) (the
+> DAT + PoP crypto spec).
+>
+> **Last updated:** 2026-12-27.
+>
+> **Secrets hygiene (hard rule).** This file is committed and pushed to GitHub. It
+> contains **no** secrets — no tokens, DATs, `sso_session_id`/`user_id`, device UIDs,
+> real IMEI, VINs, or GPS, and never the raw `flows.mitm`. Describe protocol *structure*
+> and local *file paths* only; never credential *values*. Treat `flows.mitm` like a
+> password.
+
+---
+
+## 1. What this is & the goal
+
+A Home Assistant custom integration (`custom_components/syncup_drive/`) plus a capture
+toolkit for the **T-Mobile SyncUP DRIVE** OBD vehicle tracker (**SD-7000T1**, MUNIC
+hardware, FCC `A6GC4D-4G4USV7`), which now lives inside the **T-Life** app
+(`com.tmobile.tuesdays`). T-Mobile retired the old Mojio-backed SyncUP API in **March
+2025** and offers **no public consumer API**, so everything here is reverse-engineered
+interop against the **owner's own** account and device.
+
+**Goal:** poll the owner's own vehicle (location + telemetry) into Home Assistant with
+**no phone in the loop** after a one-time sign-in. The user keeps the dongle for its
+in-car WiFi, trip notifications, and roadside assistance; HA only needs location (and
+nice-to-have telemetry) for automations. The user already runs **Traccar**, a natural
+delivery path for any poller if the direct integration proves impractical.
+
+---
+
+## 2. Current status (the honest one line)
+
+The **headless crypto is solved and proven live** (HA self-provisions its own device
+key, mints an 8-day DAT, and the server accepts HA's `ras/v3/token` id_token-mint
+request format). **The wall is login:** the account's second factor is mandatory and
+has only ever been completed inside the instrumented T-Life app's own webview — **no
+Home-Assistant-side path to a fresh verified session has succeeded end-to-end yet.** So
+the integration can do all the cryptography but has **not** completed a live sign-in for
+the user. See [§5](#5-the-login-flow-and-the-wall-the-frontier) — this is the frontier.
+
+What is **proven live**, what is **not**, and the decisive open questions are in
+[§9](#9-proven--unproven--open-questions). Do not re-derive anything in §4/§6; those are
+proven and implemented.
+
+---
+
+## 3. Repo & branch state (precise, as of 2026-12-27)
+
+- **Released:** `main` is at **v0.2.7** (`fe4bd35`); the repo auto-cuts a tagged release
+  with a HACS-installable `syncup_drive.zip` on every merge to `main` (see
+  [`.github/workflows/release.yml`](../.github/workflows/release.yml)).
+- **Local checkout lag:** the working branch's `manifest.json` still reads **0.2.6**
+  because the branch predates the `main` merge that released 0.2.7. That is expected;
+  the release workflow owns the version on `main`.
+- **Working branch `fix/encode-signin-url`** carries these commits **ahead of `main`
+  (unmerged; not all pushed):**
+  - `e727055` — route the password login to **`ras/v3/code`**, not `ras/v3/token`
+    (see the endpoint discrepancy in [§5](#5-the-login-flow-and-the-wall-the-frontier)).
+  - `9385b6b` — add [`tools/mint_id_token_probe.py`](../tools/mint_id_token_probe.py),
+    an isolated `ras/v3/token` mint probe.
+  - a follow-up adding the probe's `--generate-keys` / `--session-file` flags (these are
+    what the live mint probe in §9 actually ran with).
+  - this documentation consolidation (single KB + `AGENTS.md`/`CLAUDE.md`), 2026-12-27.
+- **Merged PR history (all to `main`):**
+
+  | PR | What |
+  |---|---|
+  | #1 | Recon: reversed backend + native auth/data integration |
+  | #2 | Token-expiry reauth, release automation, CI, install docs |
+  | #3 | **Phone-free DAT self-provisioning** (asdk crypto reversed; DAT proven live) |
+  | #4 | CI: release on every merge to `main` |
+  | #5 | **Single self-guided setup**; removed the demo + webhook push modes |
+  | #6 | Surface T-Mobile sign-in rejections in the log; silence FFDH warnings |
+  | #7 | Fix `ras/v3/token` 401: send the **snake_case** `device` schema |
+  | #8 | Fix brass DatPop `edts`: **hex, not base64url** |
+  | #9 | **Browser-assisted login**: paste the `localhost` redirect to finish sign-in |
+  | #10 | Percent-encode spaces in the browser sign-in URL |
+
+- **Stray file:** `.fuse_hidden0005f8ea00000002` in the repo root is a FUSE artifact (a
+  deleted ZIP still held open by another process on this exFAT mount), not project work;
+  safe to delete once the holding process closes. It is untracked and gitignored-adjacent.
+
+---
+
+## 4. The auth model (solved & proven)
+
+Full crypto spec: [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md).
+Backend hosts/endpoints: [`TLIFE_RECON_FINDINGS.md`](TLIFE_RECON_FINDINGS.md).
+
+**Token hierarchy** (decoded from the owner's capture):
+
+| Token | aud | TTL | cnf-bound | Role |
+|---|---|---|---|---|
+| **DAT** (`Device_Details` JWT) | TWorldDAT | **8 days** | yes (RSA) | device credential; `token_type=dat`. HA self-provisions it. |
+| **id_token** (`id_tokens[0]["id_token.direct"]`) | TWorld | **1 hour** | yes (RSA) | **the SyncUP API `authorization` credential** |
+| `access_token` | TWorld | 1 hour | **no** | brass profile calls only — **not** the API credential |
+| `sso_session_id` | — | ~1 h, **rolls every refresh** | — | session handle |
+
+**Every SyncUP API request** carries `authorization` = the 1-hour id_token,
+`x-auth-originator` = same, and `x-authorization` = a per-request **PoP** JWT.
+(`x-subscription-key` was **not** seen on these calls in the capture — see RECON.)
+
+**Two different PoP signatures — do not confuse them** (this cost the longest bug):
+
+| | **SyncUP-API PoP** ([`pop.py`](../custom_components/syncup_drive/pop.py) `PopSigner`) | **brass DatPop** ([`tlife_auth.py`](../custom_components/syncup_drive/tlife_auth.py) `build_dat_pop`) |
+|---|---|---|
+| JWT header | `{typ, alg, hash:"Base64"}` | `{typ, alg}` — **no `hash`** |
+| `edts` encoding | **base64url**(sha256(…)) | **hex**(sha256(…)) |
+| used on | the `t-life.t-mobile.com/syncup/v3/auth/*` data calls, and brass calls that carry a `hash` header (configService, ivs, nas) | the `brass …/ras/*` and `…/dat/*` calls |
+
+`edts` = digest of the concatenation of each `ehts` field's value, in `ehts` order, no
+separator. The SyncUP-API PoP appends synthetic `http-method` and `uri` (and `body` for
+POST). Validated byte-for-byte against the capture.
+
+**DAT self-provisioning (phone-free, proven live repeatedly):** generate an RSA PoP key
++ a MODP group-14 DH key locally → `dat/v2/initRegistration` (sends the DH `Device_PK`) →
+derive AES-256-CBC key/iv from the DH shared secret → `Device_Attributes` =
+AES(PoP-public-PEM) → `dat/v2/token` returns the 8-day DAT, `cnf`-bound to HA's RSA key.
+The DAT endpoints are **unauthenticated** (no bearer, no attestation blob). A
+freshly self-provisioned DAT **does** authorize the `ras` calls.
+
+---
+
+## 5. The login flow and the wall (the frontier)
+
+This is where the project is stuck, and where earlier notes were over-optimistic. State
+it exactly, because two independent observations disagree and **both are real**.
+
+### 5a. What the real app did (capture `flows.mitm`, ground truth)
+Password first-factor → `POST ras/v3/token` (with the **long app-shell DatPop**) → 200
++ `web_view_url` (`account.t-mobile.com/ams/v1/token`) + `actions:[validate_2nd_factor]`
+with methods `fpt, push_bio, push_bio_1fa, push_bio_1fa_2fa, doc, sms_temp_pin`. The 2FA
+was then completed **inside the app's own webview** — `sap/v2/actions` (NokNok FIDO) and
+the SMS path `eui/v1/initSession → sendOtp → verifyOtp` (OTP RSA-encrypted), all riding
+on an **Akamai `_abck` + `PKC` cookie + `SIDWeb` OAuth** browser session — ending at
+`POST ams/v1/sdk-form-submit → 302 → https://localhost?access_token=<URL-encoded JSON>`.
+That JSON carries a **verified `sso_session_id` + `user_id`**. A final
+`POST ras/v3/token` (sso, long DatPop) → **200 + `id_tokens[0]["id_token.direct"]`**.
+
+### 5b. What the integration/probe does (pure Python)
+Password first-factor → `POST ras/v3/code` (with the SDK **4-header** PoP:
+`content-type;accept-language;x-device-id;authorization;body`, hex `edts`) → 200 +
+`web_view_url` (`…/ams/v1/code`) + pending `sso_session_id` + the registered device
+listed active. Methods offered to HA's synthetic-device session were only the
+device-bound `fpt`/`push_bio` variants (no `sms_temp_pin`). Posting the **password** to
+`ras/v3/token` with the 4-header PoP → **401 "Unauthorized client"**.
+
+### 5c. The unreconciled discrepancy (keep both; do not assert one as the whole truth)
+- The real app sends the password to **`ras/v3/token`** with the **long** DatPop and
+  reaches `validate_2nd_factor`.
+- The probe reaches the same place via **`ras/v3/code`** with the **4-header** PoP, and
+  gets 401 if it instead posts the password to `ras/v3/token` with the 4-header PoP.
+- So the endpoint and the PoP field-set are **coupled**, and it is not settled whether
+  HA *must* use `ras/v3/code` or whether `ras/v3/token` + the long DatPop would also work
+  from HA. The integration currently uses `ras/v3/code` (branch commit `e727055`, not in
+  `main`). The id_token-mint (`async_mint_id_token`) uses the **long** DatPop, matching
+  the capture's sso exchange.
+
+### 5d. Why no Home-Assistant-side login has completed
+- A **header-only signed GET** of the authorize `web_view_url` bounces (Akamai, no
+  `_abck` sensor cookie).
+- A **real, already-signed-in browser** opening that URL **also bounced** with
+  `…/signin/v2/?error={…"wires crossed"…}` when the user tested it. The authorize URL
+  appears bound to the app-webview's Akamai/`PKC`/`SIDWeb` session (and `iamSessionId`
+  is short-lived, single-use), so a cold browser is rejected. **This means the shipped
+  "browser-assisted paste" design (PR #9) has never worked in practice.**
+- The second factor offered to HA's own device session is device biometric/push, bound
+  to the user's **pre-existing** registered device key (their phone), which HA cannot
+  sign — so HA cannot satisfy `push_bio` itself.
+- The SMS REST path (`eui/v1/*`) is clean HTTP but rides on the same Akamai/`SIDWeb`/
+  `PKC` browser session, impractical to bootstrap in pure Python.
+
+---
+
+## 6. Headless refresh chain (after a valid session is seeded)
+
+Everything here is implemented and the request formats are server-accepted; the only
+missing input is a **fresh verified `sso_session_id` + `user_id`** (see §9).
+
+1. **DAT self-provision / renewal** — §4 flow. Proven replayable; renews itself ~12 h
+   before the 8-day expiry. No phone. (`auth.py` → `_async_refresh_tlife_pop`.)
+2. **id_token mint** — `POST ras/v3/token` with the sso body (snake_case `device` block,
+   `response_selection:"id_token.direct"`, the verbatim `DEFAULT_SCOPE`), long DatPop,
+   DAT in `authorization`/`x-auth-originator`. Returns the 1-hour id_token + a rolled
+   `sso_session_id`. Read **`id_tokens[0]["id_token.direct"]`**, never the top-level
+   `access_token`. (`tlife_auth.py` → `async_mint_id_token`.)
+3. **API poll** — send that id_token + a per-call SyncUP-API PoP (§4, §8).
+
+---
+
+## 7. The integration (what's built)
+
+HACS custom integration, single self-guided mode (`MODE_TLIFE_API`, auth
+`AUTH_TLIFE_POP`). The former **demo** and **webhook push** modes were removed (PR #5),
+along with their blueprint and `update_vehicle_state` service. The only service now is
+`syncup_drive.refresh`.
+
+| File | Role |
+|---|---|
+| `tlife_dat.py` | DAT self-provision crypto + flow (`DeviceKeyMaterial`, `self_provision_dat`, DH/AES, body/header builders) |
+| `tlife_auth.py` | `ras` login + id_token mint: `async_ras_login` (password → `ras/v3/code`), `async_mint_id_token`, `build_dat_pop` (hex `edts`), snake_case `device`, `extract_id_token` |
+| `pop.py` | SyncUP-API PoP signer (`PopSigner`, base64url `edts`, `hash:"Base64"`, `public_pem()`) |
+| `auth.py` | `AuthConfig` + `SyncUpDriveAuthManager`: headless DAT + id_token refresh, persistence across restarts |
+| `config_flow.py` | guided setup: credentials → self-provision → browser-assisted MFA (shows the sign-in URL, takes the pasted `localhost` redirect) → finalize; plus reauth + options |
+| `tlife.py` | `TLifeApiClient`: POSTs `fetch/dashboard`, maps DRIVE "things" → `VehicleState` |
+| `api.py` | generic REST client + `endpoint_profile` parser (legacy `bearer`/`oauth2` path; present + tested but **not** wired into the guided flow) |
+| `const.py` | hosts, endpoints, `CONF_*`, `AUTH_*`, diagnostics redaction sets |
+| `coordinator.py`, `__init__.py` | coordinator + setup wiring + `refresh` service |
+| entities | `device_tracker.py`, `sensor.py` (12), `binary_sensor.py` (7), `entity.py`, `diagnostics.py` |
+
+Endpoints are built in (no base URL to paste). The config flow never asks for a token,
+endpoint profile, auth mode, or key material — keys are generated and the DAT is
+self-provisioned automatically. Tests: ~103 pass, ruff clean; `test_tlife_dat.py`
+includes an offline *fake brass server* that does the real server-side DH + AES decrypt.
+
+---
+
+## 8. Data layer (confirmed call shapes from the capture)
+
+All on `https://t-life.t-mobile.com/syncup/v3/auth/*`, each carrying the id_token trio +
+a **SyncUP-API PoP** (base64url, `hash:"Base64"`). The integration currently polls only
+`fetch/dashboard`. See RECON for the endpoint table.
+
+- `POST fetch/dashboard` → 200. Body `{isSyncupUser, refresh:{hsiRefresh, storeRefresh,
+  syncupRefresh}, storeDistance}`. PoP `ehts` ends `…;http-method;body` (POST, **no `uri`**).
+- `GET  fetch/thingsById/{thing-id}` → 200. PoP `ehts` ends `…;http-method;uri`.
+- `GET  fetch/location-history?after&filter&limit&thing-id` → 200.
+- `GET  drive/things/{thing-id}/trips/{trip-id}` → 200.
+- `POST signalr/negotiate` → 200 (Azure SignalR push; live location/trip channel).
+- `POST devices/push/register/device` → 400 (needs a valid FCM/APNS push token; not
+  needed for polling).
+
+`tlife.py`'s `map_dashboard` reads `data.syncupResponse.items[]` + `.devices[]`; a DRIVE
+thing (`thingType == "DRIVE"`) maps to a vehicle (location, battery mV→V, fuel %, parked/
+ignition/engine status flags via the `has*` presence flags). **Open precision item:** the
+POST PoP `ehts` in `pop.py` appends `http-method;uri;body`, but the captured POST
+(`fetch/dashboard`) signs `http-method;body` with **no `uri`**; the integration's data
+POST has never been exercised live, so this ordering is unverified against the wire.
+
+---
+
+## 9. Proven / unproven / open questions
+
+**Proven live** (do not re-derive):
+- DAT self-provision with HA's own fresh RSA+DH keys → HTTP 200/200, DAT `cnf` ==
+  HA's RSA public key. Replaying `Device_Attributes`+`Device_PK` mints a fresh DAT.
+- `ras/v3/code` password call + its 4-header PoP → 200 + `web_view_url` + device active.
+- The `ras/v3/token` sso-mint **request format** is accepted: the one probe that reached
+  it passed DAT, DatPop, body, and snake_case device validation and got to **session
+  evaluation**, failing only with `400 "Please Login with Password"` because the fed
+  `sso_session_id` was ~13 h old / already rolled. (Not `"Unauthorized client"` — the
+  plumbing downstream of 2FA is correct.)
+- The whole §4 crypto spec.
+
+**Not yet verified live:**
+- Any **end-to-end login from Home Assistant** (no run has produced a working id_token
+  for the user). The browser-assisted paste (shipped design) bounced in a real browser.
+- The **id_token mint from a *fresh* session** (only ever tried with a stale one).
+- The integration's **data-layer** calls against the live API.
+
+**Decisive open questions (in priority order):**
+1. **Can a seconds-fresh verified `sso_session_id` (captured from the instrumented app)
+   exchanged against *HA's own* self-provisioned DAT mint an id_token?** If yes, the
+   phone-free design is confirmed and the remaining problem is purely *obtaining* a fresh
+   session. If the server binds the sso to the originating device's DAT, cross-device
+   reuse fails and the approach needs rethinking. **The decisive test:** capture a fresh
+   session via the patched app and feed it to `tools/mint_id_token_probe.py` within
+   seconds. (`--generate-keys --session-file …`.)
+2. **Is there any HA/user-side way to complete the 2nd factor and obtain a fresh verified
+   session at all?** Candidates: (A) browser paste — **one real-browser test failed**;
+   (B) push_bio headless — blocked (challenge bound to the phone's key); (C) paste a
+   seconds-fresh captured sso (works in principle per #1). Right now **C is the only
+   path with no known blocker**, and it needs the instrumented app to produce the session.
+3. **Reconcile the password endpoint** (§5c): app uses `ras/v3/token`+long PoP; integration
+   uses `ras/v3/code`+4-header. Confirm whether HA must use `ras/v3/code`.
+
+**Ruled out:** on-device Frida key extraction (T-Life's `obleffycjl` packer wipes smali
+edits; `libfrida-detector.so` reports "device posture"). Pure static RE avoided all of
+it, and self-provisioning made phone key-extraction unnecessary anyway.
+
+---
+
+## 10. Local workspace (on the user's machine, NEVER committed)
+
+These persist across sessions and are the source of truth for every request shape. All
+contain secrets — treat like passwords.
+
+| What | Path | Notes |
+|---|---|---|
+| **Decrypted capture** of a full working T-Life login + SyncUP data flow | `/media/sundar/5AEF89230B4AE078/tlife-work/cap/flows.mitm` | **SECRET.** Read with **system** `python3` + `from mitmproxy.io import FlowReader` (the frida venv lacks mitmproxy). Holds tokens, VIN, GPS, session ids. |
+| **Unpacked `asdk` SDK sources** (the RE goldmine) | `/media/sundar/…/Downloads/com.tmobile.drive.apk_Decompiler.com/sources/` | Decompiled standalone SyncUP DRIVE app `com.tmobile.drive` 1.11.0; bundles the same `com.tmobile.asdk`/`datsdk`/`popsigning`/`ras` SDK as T-Life but **unpacked** (T-Life ships it packed as `assets/obleffycjl.szip`). Key files: `popsigning/CryptoUtils.java`, `DHKeyPairHelper.java`, `RsaKeyPairHelper.java`, `datsdk/dat/tasks/GetDatFromNetworkTask.java` + `dat/s.java`, `InitDeviceDetailsTask.java` + `dat/n.java`/`dat/r.java`, `ras/b.java` (=`ras/v3/code`) / `ras/a.java` (=`ras/v3/token`), `assets/environment.json` (`Config.PROD.*`). |
+| Extracted (rolled, likely stale) sessions from the capture | `/media/sundar/…/tlife-work/extracted-session.json` | Session ids; local only. |
+| Patched/re-signed T-Life 12.6.1 split APKs + keystore | `/media/sundar/…/tlife-work/fast/` (`final/`, `objwork/`; `key.jks`, storepass `android`, cert sha256 `7a72b745…`) | NSC swapped to trust a user CA; used for the decrypting capture. |
+| T-Life APK splits (native libs: `libobleffycjl.so`, `libfrida-detector.so`, `libTMXProfiling*`) | `/media/sundar/…/tlife-work/fast/{com.tmobile.tuesdays.apk,config.arm64_v8a.apk,config.xxhdpi.apk}` | arm64 split holds the native libs. |
+| XAPK | repo root `T-Life_12.6.1_APKPure.xapk` (gitignored) | APKPure mirror. |
+
+**Devices & box:** Pixel 7 "panther" (Android, **unrooted**, stock T-Life 12.6.1, **not
+debuggable** — no `run-as`/adb backup, so adb can't read T-Life storage; the patched
+build is the only capture route). Moto E (rooted LineageOS/Magisk) is too old for current
+T-Life. This Linux box has `apktool` 3.0.2, `apksigner`, `zipalign`, `java` 21, system
+`python3` (with `mitmproxy` + `cryptography`); missing `patchelf`, `frida`/`objection`
+(pip-installable), `baksmali`/`smali` CLIs. The big data drive is **exFAT**
+(case-insensitive) — `apktool d`/baksmali collide there; decompile on **ext4** (a
+scratchpad on `/`).
+
+---
+
+## 11. Standing conventions
+
+- **Never commit** `flows.mitm`, tokens, DATs, `sso_session_id`/`user_id`, device UIDs,
+  real IMEI, VINs, GPS, app bundles, or raw captures. Analysis scripts live in the
+  session scratchpad, not the repo. Structure and local paths only in committed docs.
+- Live calls to `brass.account.t-mobile.com` use the owner's **own** account for
+  interop — allowed, but **minimize** them; repeated password attempts get throttled
+  (`408 Request Timeout` / rate-limit). Space them out; prefer the isolated mint probe
+  over re-hitting the password endpoint.
+- The maintainer explicitly authorized scripting the password login **for their own
+  account/project** (this overrode the original handoff's "never script the password
+  login" note). The never-commit-secrets rule stays in force regardless.
+- Downloaded APKs/archives are **untrusted**: keep each in its own dir, pass paths as
+  args, run any Python that reads them with `python3 -I`. In `curl`, use `--form-string`,
+  not `-F`.
+
+---
+
+## 12. Documentation map
+
+| Doc | Owns |
+|---|---|
+| **this file** | overview, status, repo/branch state, auth-model summary, login wall, open questions, local workspace, conventions |
+| [`TLIFE_RECON_FINDINGS.md`](TLIFE_RECON_FINDINGS.md) | backend hosts, the `syncup/v3/auth/*` endpoint table, two-app architecture, historical recon & dead ends |
+| [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md) | the proven DAT + PoP crypto spec (DH group, KDF, `Device_Attributes`, both PoP flavors) |
+| [`API_DISCOVERY.md`](API_DISCOVERY.md) | how to capture your own T-Life session and redact it (RE/developer toolkit) |
+| [`../README.md`](../README.md) | user-facing install + entities |
+
+**Private per-project memory** (not in the repo; maintainer's machine) seeds this file:
+`~/.claude/projects/-media-sundar-…-syncup-drive/memory/` — `unpacked-asdk-sources`,
+`tlife-login-flow`, `tlife-mint-probe-result`, `maintain-knowledge-base`, indexed by
+`MEMORY.md`. Keep this doc in step when those change.
