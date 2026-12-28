@@ -3,8 +3,9 @@
     "step": {
       "user": {
         "title": "T-Mobile SyncUP DRIVE",
-        "description": "Sign in with your T-Mobile ID. Home Assistant generates its own device key, registers it with T-Mobile, and polls your SyncUP DRIVE vehicles automatically. Your password is used once to sign in and is never stored.",
+        "description": "Two ways to connect. Preferred: paste a captured T-Life session (the access_token JSON from the …?access_token=… sign-in redirect, or just the sso_session_id/user_id) — Home Assistant generates its own device key, registers it with T-Mobile, and starts polling, with no password or browser step. Otherwise leave that blank and enter your T-Mobile ID + password to sign in here. Your password is used once and never stored.",
         "data": {
+          "captured_session": "Captured session (access_token JSON or redirect URL) — optional",
           "username": "T-Mobile ID (phone number or email)",
           "password": "Password",
           "name": "Entry name",

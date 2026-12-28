@@ -20,11 +20,13 @@ claims ``iat``, ``exp``, ``ehts``, ``edts`` where::
     ehts = ";".join(ordered field names that are signed)
     edts = base64url( sha256( "".join(value(f) for f in ehts_fields) ) )
 
-The synthetic fields ``http-method`` (upper-case verb) and ``uri`` (request path
-*including* the query string) are always the final two entries. All other entries
-are request header names; their values must be byte-identical to what is sent on
-the wire. This construction was validated by recomputing ``edts`` from a captured
-request and matching the value inside the real signed token exactly.
+The synthetic trailer depends on the request: a **GET** ends ``…;http-method;uri``
+(request path incl. query string), while a **POST** ends ``…;http-method;body`` —
+the captured ``fetch/dashboard``/``profile`` POSTs sign the body, **not** the uri,
+and the ``thingsById`` GET signs the uri, not a body. All other entries are request
+header names; their values must be byte-identical to what is sent on the wire. This
+construction was validated by recomputing ``edts`` from captured POST and GET
+requests and matching the value inside each real signed token exactly.
 
 Only the signing/registration primitives live here; wiring into the request path
 is done by :mod:`.auth`. ``cryptography`` and ``PyJWT`` are runtime requirements
@@ -47,9 +49,12 @@ except ImportError:  # pragma: no cover
     serialization = None  # type: ignore[assignment]
     rsa = None  # type: ignore[assignment]
 
-# Default ``ehts`` field order as observed in T-Life 12.6.1 GET requests. The last
-# two entries are synthetic. Callers may pass a different order to match the exact
-# header set of a given request; the two synthetic fields are appended if absent.
+# Default ``ehts`` field order as observed in T-Life 12.6.1 SyncUP data requests
+# (``fetch/dashboard`` POST and ``fetch/thingsById`` GET share this header set). The
+# synthetic trailer is NOT part of this tuple: :meth:`PopSigner.sign` appends
+# ``http-method;body`` for a request with a body (POST) or ``http-method;uri`` for one
+# without (GET), matching the capture. Callers may pass a different order for other
+# endpoints (e.g. ``profile/v2/fetch/profile``); the trailer rule still applies.
 DEFAULT_EHTS_FIELDS: tuple[str, ...] = (
     "Syncup-Product",
     "service-transaction-id",
@@ -80,14 +85,13 @@ DEFAULT_EHTS_FIELDS: tuple[str, ...] = (
     "x-auth-originator",
     "session-id",
     "token-type-loa",
-    "http-method",
-    "uri",
 )
 
 # PoP tokens observed on the wire carry a ~125 second validity window.
 DEFAULT_POP_TTL_SECONDS: int = 120
 
-_SYNTHETIC_FIELDS = ("http-method", "uri")
+# Fields the signer manages itself (never part of a caller's header-name list).
+_SYNTHETIC_FIELDS = ("http-method", "uri", "body")
 
 
 class PopSigningError(Exception):
@@ -196,18 +200,19 @@ class PopSigner:
         ``headers`` supplies the values for every non-synthetic ``ehts`` field; it
         must contain exactly the headers that will be sent (empty strings allowed).
         ``uri`` is the request path including any query string; ``method`` is the
-        HTTP verb (upper-cased here). For requests with a body (POST/PUT) the
-        ``ehts`` list includes a ``body`` entry whose value is the exact raw request
-        body; pass it via ``body`` so the ``edts`` digest matches the server's.
+        HTTP verb (upper-cased here). ``ehts_fields`` is the header-name list WITHOUT
+        the synthetic trailer; this method appends it per the captured rule — a
+        request with a ``body`` (POST/PUT) signs ``http-method;body`` (no uri), one
+        without (GET) signs ``http-method;uri`` (no body). A caller that already placed
+        ``http-method``/``uri``/``body`` in ``ehts_fields`` is honoured verbatim.
         """
-        fields = list(ehts_fields) if ehts_fields is not None else list(DEFAULT_EHTS_FIELDS)
-        for synthetic in _SYNTHETIC_FIELDS:
-            if synthetic not in fields:
-                fields.append(synthetic)
-        # POST requests sign the request body too; append it if the caller did not
-        # already place a ``body`` field in the ehts list.
-        if body and "body" not in fields:
-            fields.append("body")
+        provided = list(ehts_fields) if ehts_fields is not None else list(DEFAULT_EHTS_FIELDS)
+        if any(f in _SYNTHETIC_FIELDS for f in provided):
+            # Caller supplied the full ehts including its own trailer: trust it.
+            fields = provided
+        else:
+            trailer = ["http-method", "body"] if body else ["http-method", "uri"]
+            fields = provided + trailer
 
         values: dict[str, str] = {k: v for k, v in headers.items()}
         values["http-method"] = method.upper()

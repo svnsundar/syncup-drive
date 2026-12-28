@@ -46,6 +46,11 @@ TLIFE_EP_LOCATION_HISTORY: Final = "syncup/v3/auth/fetch/location-history"
 TLIFE_EP_TRIP: Final = "syncup/v3/auth/drive/things/{thing_id}/trips/{trip_id}"
 TLIFE_EP_SIGNALR_NEGOTIATE: Final = "syncup/v3/auth/signalr/negotiate"
 
+# Profile bootstrap (relative to TLIFE_BASE_URL): its response header
+# ``x-kyobi-participantkey`` is required (and PoP-signed) on every syncup/v3 data call.
+TLIFE_EP_PROFILE: Final = "profile/v2/fetch/profile"
+TLIFE_PROFILE_BODY: Final = '{"additionalProductNames":["CX_EDGE_UNIVERSAL_ID"],"ageSignal":"NA"}'
+
 # Auth header names used by the T-Life gateway.
 TLIFE_HDR_AUTHORIZATION: Final = "authorization"
 TLIFE_HDR_ORIGINATOR: Final = "x-auth-originator"
@@ -83,6 +88,12 @@ CONF_USER_ID: Final = "user_id"
 CONF_DAT: Final = "dat"  # 8-day device-attestation token (ras/v3/token authorization)
 CONF_DH_PRIVATE_KEY: Final = "dh_private_key"  # MODP group-14 DH key (Device_PK)
 CONF_DAT_DEVICE_ID: Final = "dat_device_id"  # base64 urn:gsma:imei x-device-id handle
+CONF_DEVICE_AUTH_PRIVATE_KEY: Final = "device_auth_private_key"  # swk deviceAssertion key
+
+# SyncUP data-call session material (obtained headlessly, PoP-signed on every call).
+CONF_SESSION_ID: Final = "session_id"  # ras/v3/token ``session_number`` resp header
+CONF_PARTICIPANT_KEY: Final = "participant_key"  # profile ``x-kyobi-participantkey``
+CONF_KYOBI_DEVICE_ID: Final = "kyobi_device_id"  # client-generated 16-hex x-kyobi-deviceid
 
 CONF_REDACT_COORDINATES: Final = "redact_coordinates"
 
@@ -119,6 +130,10 @@ TO_REDACT_CONFIG: Final[set[str]] = {
     CONF_DAT,
     CONF_DH_PRIVATE_KEY,
     CONF_DAT_DEVICE_ID,
+    CONF_DEVICE_AUTH_PRIVATE_KEY,
+    CONF_SESSION_ID,
+    CONF_PARTICIPANT_KEY,
+    CONF_KYOBI_DEVICE_ID,
     "access_token",
     "authorization",
     "x-api-key",

@@ -8,7 +8,7 @@
 > shapes) and [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md) (the
 > DAT + PoP crypto spec).
 >
-> **Last updated:** 2026-12-27.
+> **Last updated:** 2026-12-28.
 >
 > **Secrets hygiene (hard rule).** This file is committed and pushed to GitHub. It
 > contains **no** secrets — no tokens, DATs, `sso_session_id`/`user_id`, device UIDs,
@@ -39,11 +39,16 @@ delivery path for any poller if the direct integration proves impractical.
 
 The **headless crypto is solved and proven live** (HA self-provisions its own device
 key, mints an 8-day DAT, and the server accepts HA's `ras/v3/token` id_token-mint
-request format). **The wall is login:** the account's second factor is mandatory and
-has only ever been completed inside the instrumented T-Life app's own webview — **no
-Home-Assistant-side path to a fresh verified session has succeeded end-to-end yet.** So
-the integration can do all the cryptography but has **not** completed a live sign-in for
-the user. See [§5](#5-the-login-flow-and-the-wall-the-frontier) — this is the frontier.
+request format). **Decisive test #1 now PASSED (2026-12-26):** a phone-captured, still
+**pristine** (unconsumed) verified `sso_session_id` + `user_id` successfully minted a
+1-hour `cnf`-bound id_token against HA's **own** freshly self-provisioned DAT — twice,
+back-to-back. So the server does **not** bind the sso to the originating device's DAT:
+cross-device mint works, and the phone-free design is confirmed. See
+[§9](#9-proven--unproven--open-questions) #1 for the exact method and the one hard
+constraint (the sso must reach HA **before** the app rolls it). **What remains is the
+*login UX*, not the crypto:** obtaining that fresh session still took the instrumented
+patched app + a capture proxy (and blocking the app's own sso-mint). See
+[§5](#5-the-login-flow-and-the-wall-the-frontier) — that is now the only frontier.
 
 What is **proven live**, what is **not**, and the decisive open questions are in
 [§9](#9-proven--unproven--open-questions). Do not re-derive anything in §4/§6; those are
@@ -132,6 +137,13 @@ freshly self-provisioned DAT **does** authorize the `ras` calls.
 
 This is where the project is stuck, and where earlier notes were over-optimistic. State
 it exactly, because two independent observations disagree and **both are real**.
+
+> **Update 2026-12-26:** the *downstream* half of this wall is gone — a session captured
+> at the `sdk-form-submit` 302 (§5a) mints a live id_token against HA's own DAT (§9 #1).
+> What is still unsolved is completing the 2FA and obtaining that session **without** the
+> instrumented patched app. The confirmed capture used the patched app + a `mitmdump`
+> proxy and had to **block the app's own sso-mint** so the captured sso was not rolled
+> first; the human still did the password + SMS-OTP in the app's webview.
 
 ### 5a. What the real app did (capture `flows.mitm`, ground truth)
 Password first-factor → `POST ras/v3/token` (with the **long app-shell DatPop**) → 200
@@ -239,10 +251,69 @@ a **SyncUP-API PoP** (base64url, `hash:"Base64"`). The integration currently pol
 
 `tlife.py`'s `map_dashboard` reads `data.syncupResponse.items[]` + `.devices[]`; a DRIVE
 thing (`thingType == "DRIVE"`) maps to a vehicle (location, battery mV→V, fuel %, parked/
-ignition/engine status flags via the `has*` presence flags). **Open precision item:** the
-POST PoP `ehts` in `pop.py` appends `http-method;uri;body`, but the captured POST
-(`fetch/dashboard`) signs `http-method;body` with **no `uri`**; the integration's data
-POST has never been exercised live, so this ordering is unverified against the wire.
+ignition/engine status flags via the `has*` presence flags).
+
+### 8a. What a working data call actually needs (2026-12-26, from live tries)
+
+A live end-to-end attempt (self-provision → mint → poll, driven through the real
+`TLifeApiClient`) got as far as the dashboard and surfaced the real requirements. These
+are now **implemented and the PoP/ehts are byte-verified** against the capture:
+
+- **PoP trailer (fixed):** POST signs `…;http-method;body` (no `uri`); GET signs
+  `…;http-method;uri` (no body). `pop.DEFAULT_EHTS_FIELDS` is the dashboard/thingsById set
+  (minus the trailer, which the signer appends). Byte-reproduced from the capture.
+- **App-identity headers (baked):** `Syncup-Product:DRIVE`, `app-version`, `build-number`,
+  `channel-id:APP`, `application-id/app-name/origin-application-id:TLIFE`, `device-model`,
+  `user-agent:okhttp/4.12.0`, **`token-type-loa:loa2`** (data calls; the ras mint uses
+  loa0), etc. — `tlife._COMMON_APP_HEADERS`. Forge-able, like `RAS_DEVICE_META`.
+- **`session-id`** = the `ras/v3/token` **`session_number` response header** (rolls each
+  mint; captured in `IdTokenResult.session_number`, stored in `CONF_SESSION_ID`).
+- **`x-kyobi-deviceid`** = client-generated 16-hex, stable per entry (`CONF_KYOBI_DEVICE_ID`).
+- **`x-kyobi-participantkey`** = response header of a **profile bootstrap** call,
+  `POST profile/v2/fetch/profile` (body `{"additionalProductNames":["CX_EDGE_UNIVERSAL_ID"],
+  "ageSignal":"NA"}`), which uses its own `ehts` (`tlife.PROFILE_EHTS`) — no Syncup-Product,
+  adds the `x-kyobi-*` identity set + `x-kyobi-childsessionid`.
+
+### 8b. The `swk` upgrade — now fully wired (2026-12-28)
+
+**The SyncUP gateway rejects (401) the raw `ras/v3/token` id_token.** The data calls use a
+**device-key-attested** id_token whose `amr` includes **`swk`**, minted by a further call
+that is **now implemented end-to-end** (`tlife_auth.async_nas_app_auth`), with every field
+byte-verified against the 12.6.1 capture:
+
+- `POST brass.account.t-mobile.com/nas/v1/app/auth`, authed by the **DAT** (not an
+  id_token), `token-type-loa: loa0`, PoP = **SyncUP-API flavour** (base64url `edts`,
+  `hash:"Base64"` — *not* the hex DatPop), `ehts` = `RAS_POP_EHTS` with `http-method` before
+  `body` (`tlife_auth.NAS_POP_EHTS`, verified exact). Response
+  `data.idTokens[0]["id_token.direct"]` is the `swk` token (`amrStatus.{swkr,swk}` ==
+  `completed`).
+- Body (keys verified to match the capture exactly): `oauthParams` (`amr:"swkr swk"`),
+  `app` (`NAS_APP_META`), `device` (`NAS_DEVICE_META` + the three crypto fields below),
+  `user`.
+  - `device.cnf` = our **PoP public PEM** (`pop_public_pem`), **byte-identical to the DAT's
+    own `cnf` claim** (confirmed by fingerprint).
+  - `device.deviceAuthPublicKey` = SPKI PEM of a **2nd generated RSA key** (the "device-auth"
+    key), distinct from the PoP/`cnf` key. Generated once and **persisted**
+    (`CONF_DEVICE_AUTH_PRIVATE_KEY` / `AuthConfig.device_auth_private_key_pem`).
+  - `device.deviceAssertion` = a **PS256** JWT (`build_device_assertion`), header
+    `{alg:PS256,typ:JWT}`, claims **in order** `iat, exp(=iat+305), msisdn, user_id,
+    device_id, client_id:"TWorld", cnf, iss:"ASDK"`, where `cnf` = `base64(DER SPKI)` of the
+    device-auth key; **signed by the device-auth key** with RSASSA-PSS (MGF1-SHA256, salt
+    length **32**, pinned via `cryptography` not PyJWT — the server verifies the signature
+    against the embedded `cnf`).
+  - `user.sessionJWT` = the **top-level `sessionJWT` in the `ras/v3/token` response** (not a
+    separate call).
+  - `user.accountPicker.ban` + the assertion `msisdn` come from the **`access_token`'s
+    `accountPicker` claim** (`{ban, msisdn, bb}`) in the same `ras/v3/token` response (the
+    earlier §8b guess of `ras/v3/getProfile` was wrong — `getProfile` returns only
+    `firstName`; `msisdn` also equals the id_token `nonce` claim, used as a fallback).
+
+`async_mint_id_token` now surfaces these inputs (`access_token`, `sessionJWT`, `user_id`,
+derived `ban`/`msisdn`) on `IdTokenResult`; `auth._async_refresh_tlife_pop` and both
+`config_flow` login paths generate/persist the device-auth key and feed them to
+`async_nas_app_auth`. All headless (no browser). **Still unverified live** (needs a fresh
+sso session + a non-throttled brass window — see §9); the request is complete and its
+structure/crypto are offline-verified against the capture.
 
 ---
 
@@ -257,27 +328,47 @@ POST has never been exercised live, so this ordering is unverified against the w
   evaluation**, failing only with `400 "Please Login with Password"` because the fed
   `sso_session_id` was ~13 h old / already rolled. (Not `"Unauthorized client"` — the
   plumbing downstream of 2FA is correct.)
+- **id_token mint from a *fresh*, *pristine* session → PASSED (2026-12-26).** A verified
+  `sso_session_id` + `user_id` captured from the patched app's `sdk-form-submit` 302
+  redirect, exchanged against HA's **own** freshly self-provisioned DAT (fresh RSA+DH
+  keys), returned a 1-hour `cnf`-bound id_token (len 3644, TTL 3599 s) — reproduced twice.
+  The server does **not** bind the sso to the originating device's DAT (cross-device mint
+  works). Method/constraint in question #1 below.
 - The whole §4 crypto spec.
 
 **Not yet verified live:**
-- Any **end-to-end login from Home Assistant** (no run has produced a working id_token
-  for the user). The browser-assisted paste (shipped design) bounced in a real browser.
-- The **id_token mint from a *fresh* session** (only ever tried with a stale one).
-- The integration's **data-layer** calls against the live API.
+- Any **fully HA/user-only end-to-end login** (no instrumented app). The 2FA still had to
+  be completed in the patched app's webview; the browser-assisted paste (shipped design)
+  bounced in a real browser.
+- The integration's **data-layer** calls against the live API. Mint → session-id → profile
+  bootstrap all run and PoP/ehts are byte-verified. The **`swk`-upgraded** id_token (§8b) is
+  now **fully wired and offline-verified** (nas body keys match the capture exactly; the
+  PS256 assertion, `cnf` binding, PoP ehts and ban/msisdn/sessionJWT sources are all
+  byte-checked against `flows.mitm`), but has **not been exercised live** yet — the next
+  live attempt needs a fresh verified sso session (§5/#1–2) and a non-throttled brass
+  window. Running `nas/v1/app/auth` live + confirming the dashboard returns the vehicle is
+  the remaining verification.
 
 **Decisive open questions (in priority order):**
-1. **Can a seconds-fresh verified `sso_session_id` (captured from the instrumented app)
-   exchanged against *HA's own* self-provisioned DAT mint an id_token?** If yes, the
-   phone-free design is confirmed and the remaining problem is purely *obtaining* a fresh
-   session. If the server binds the sso to the originating device's DAT, cross-device
-   reuse fails and the approach needs rethinking. **The decisive test:** capture a fresh
-   session via the patched app and feed it to `tools/mint_id_token_probe.py` within
-   seconds. (`--generate-keys --session-file …`.)
+1. **ANSWERED YES (2026-12-26): a phone-captured verified `sso_session_id` mints an
+   id_token against *HA's own* self-provisioned DAT.** Cross-device binding is **not**
+   enforced, so the phone-free crypto design is confirmed; the only remaining problem is
+   *obtaining* a fresh session (now question #2). **Method that worked** (see
+   `scratchpad/catch_and_mint.py`, local): a `mitmdump` addon on the patched app's proxied
+   traffic (a) parsed the `access_token` JSON out of the `POST ams/v1/sdk-form-submit` 302
+   `Location` → `{sso_session_id, user_id}`, (b) **blocked the app's own `ras/v3/token`
+   sso-mint** (any such POST whose body carries `sso_session_id`) so the captured sso was
+   never rolled, then (c) fired `tools/mint_id_token_probe.py --generate-keys
+   --session-file …`, which self-provisions a fresh DAT and mints. **The one hard
+   constraint:** the sso is single-use/rolling — HA must mint it **before** the app does,
+   or it comes back stale (`400 "Please Login with Password"`, exactly the old failure).
 2. **Is there any HA/user-side way to complete the 2nd factor and obtain a fresh verified
-   session at all?** Candidates: (A) browser paste — **one real-browser test failed**;
-   (B) push_bio headless — blocked (challenge bound to the phone's key); (C) paste a
-   seconds-fresh captured sso (works in principle per #1). Right now **C is the only
-   path with no known blocker**, and it needs the instrumented app to produce the session.
+   session *without* the instrumented app?** This is now the whole frontier. Candidates:
+   (A) browser paste — **one real-browser test failed**; (B) push_bio headless — blocked
+   (challenge bound to the phone's key); (C) capture via the patched app + proxy, blocking
+   the app's sso-mint — **proven to work (#1)** but needs the instrumented app and is not a
+   normal-user flow. C is the only path with no known blocker; the open work is making it
+   practical (e.g. a documented one-time capture, or a lighter interception than full MITM).
 3. **Reconcile the password endpoint** (§5c): app uses `ras/v3/token`+long PoP; integration
    uses `ras/v3/code`+4-header. Confirm whether HA must use `ras/v3/code`.
 

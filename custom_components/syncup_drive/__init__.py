@@ -26,12 +26,15 @@ from .const import (
     CONF_BASE_URL,
     CONF_DAT,
     CONF_DAT_DEVICE_ID,
+    CONF_DEVICE_AUTH_PRIVATE_KEY,
     CONF_DH_PRIVATE_KEY,
     CONF_HEADERS,
+    CONF_KYOBI_DEVICE_ID,
     CONF_ORIGINATOR_TOKEN,
     CONF_POP_PRIVATE_KEY,
     CONF_REQUEST_TIMEOUT,
     CONF_SCAN_INTERVAL,
+    CONF_SESSION_ID,
     CONF_SSO_SESSION_ID,
     CONF_SUBSCRIPTION_KEY,
     CONF_TOKEN,
@@ -185,7 +188,15 @@ async def async_setup_entry(
         dat_device_id=(
             str(_get_setting(entry, CONF_DAT_DEVICE_ID, "") or "").strip() or None
         ),
+        device_auth_private_key_pem=(
+            str(_get_setting(entry, CONF_DEVICE_AUTH_PRIVATE_KEY, "") or "").strip()
+            or None
+        ),
         dat_base_url=TLIFE_DAT_BASE_URL,
+        session_id=str(_get_setting(entry, CONF_SESSION_ID, "") or "").strip() or None,
+        kyobi_device_id=(
+            str(_get_setting(entry, CONF_KYOBI_DEVICE_ID, "") or "").strip() or None
+        ),
     )
     auth_manager = SyncUpDriveAuthManager(
         auth_config,

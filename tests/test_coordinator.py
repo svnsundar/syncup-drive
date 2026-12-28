@@ -112,9 +112,14 @@ class TestCoordinator:
         from custom_components.syncup_drive.pop import PopSigner
 
         # Valid (non-expired) token + a PoP key, and no sso/user_id so the manager
-        # does not attempt a headless refresh. One empty dashboard response.
+        # does not attempt a headless refresh. The first poll makes two POSTs: the
+        # profile bootstrap (its x-kyobi-participantkey header is absent here) and the
+        # dashboard; queue an empty response for each.
         hass.data["_test_session"] = fake_session_cls(
-            [fake_response_cls(status=200, json_data={})]
+            [
+                fake_response_cls(status=200, json_data={}),  # profile bootstrap
+                fake_response_cls(status=200, json_data={}),  # dashboard
+            ]
         )
         entry = ConfigEntry(
             entry_id="setup_1",

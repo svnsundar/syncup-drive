@@ -71,6 +71,20 @@ class AuthConfig:
     user_id: str | None = None
     dat_device_id: str | None = None
     dat_base_url: str | None = None
+    # A 2nd RSA key (distinct from the PoP/``cnf`` key) that PS256-signs the
+    # ``deviceAssertion`` for the nas/v1/app/auth ``swk`` upgrade. Generated once and
+    # persisted; it is attestation material, not bound into the DAT ``cnf``.
+    device_auth_private_key_pem: str | None = None
+
+    # --- SyncUP data-call session identity (headless) ---
+    # ``session_id`` is the ras/v3/token ``session_number`` response header (rolls with
+    # each id_token mint). ``participant_key`` is the ``x-kyobi-participantkey`` returned
+    # by the profile bootstrap; it is refetched whenever the session rolls. Both are
+    # PoP-signed on every SyncUP data call. ``kyobi_device_id`` is a client-generated
+    # 16-hex handle, stable for the life of the entry.
+    session_id: str | None = None
+    participant_key: str | None = None
+    kyobi_device_id: str | None = None
 
 
 class SyncUpDriveAuthManager:
@@ -169,21 +183,56 @@ class SyncUpDriveAuthManager:
         return self._pop_signer
 
     def build_pop_header(
-        self, method: str, uri: str, headers: dict[str, str], *, body: str = ""
+        self,
+        method: str,
+        uri: str,
+        headers: dict[str, str],
+        *,
+        body: str = "",
+        ehts_fields: list[str] | tuple[str, ...] | None = None,
     ) -> str | None:
         """Return the ``x-authorization`` PoP token for a request, or None.
 
         ``uri`` must be the request path including any query string; ``headers`` the
         (near-)final header set that will be sent, so signed values match the wire.
         ``body`` is the exact request body (for POST/PUT), which is folded into the
-        PoP digest. Returns None when not in T-Life PoP mode.
+        PoP digest. ``ehts_fields`` overrides the signed header-name list for endpoints
+        with a different set (e.g. the profile bootstrap); it must NOT include the
+        synthetic trailer, which the signer appends per method/body. Returns None when
+        not in T-Life PoP mode.
         """
         if self._config.mode != AUTH_TLIFE_POP:
             return None
         signer = self._get_pop_signer()
+        fields = ehts_fields if ehts_fields is not None else self._config.pop_ehts_fields
         return signer.sign(
-            method, uri, headers, body=body, ehts_fields=self._config.pop_ehts_fields
+            method, uri, headers, body=body, ehts_fields=list(fields) if fields else None
         )
+
+    @property
+    def syncup_session_id(self) -> str | None:
+        """The current SyncUP ``session-id`` (ras ``session_number``), if minted."""
+        return self._config.session_id
+
+    @property
+    def participant_key(self) -> str | None:
+        """The cached ``x-kyobi-participantkey`` for the current session, if fetched."""
+        return self._config.participant_key
+
+    async def ensure_kyobi_device_id(self) -> str:
+        """Return the stable client ``x-kyobi-deviceid`` (16-hex), generating once."""
+        if not self._config.kyobi_device_id:
+            import secrets
+
+            self._config.kyobi_device_id = secrets.token_hex(8)
+            await self._persist_auth({"kyobi_device_id": self._config.kyobi_device_id})
+        return self._config.kyobi_device_id
+
+    async def store_participant_key(self, participant_key: str) -> None:
+        """Cache + persist the ``x-kyobi-participantkey`` from the profile bootstrap."""
+        if participant_key and participant_key != self._config.participant_key:
+            self._config.participant_key = participant_key
+            await self._persist_auth({"participant_key": participant_key})
 
     async def async_get_access_token(self, session: Any) -> str | None:
         """Return a valid access token, refreshing first if expired."""
@@ -241,7 +290,12 @@ class SyncUpDriveAuthManager:
     async def _async_refresh_tlife_pop(self, session: Any) -> str:
         """Self-provision/renew the DAT as needed, then mint a fresh 1-hour id_token."""
         from .api import SyncUpDriveAuthError
-        from .tlife_auth import async_mint_id_token, token_seconds_remaining
+        from .tlife_auth import (
+            async_mint_id_token,
+            async_nas_app_auth,
+            decode_jwt_exp,
+            token_seconds_remaining,
+        )
         from .tlife_dat import (
             DatProvisionError,
             DeviceKeyMaterial,
@@ -303,18 +357,55 @@ class SyncUpDriveAuthManager:
                     f"id_token refresh via ras/v3/token failed: {err}"
                 ) from err
 
-            self._config.token = minted.id_token
-            self._config.originator_token = minted.id_token
+            # 3. Upgrade to the device-key-attested (swk) id_token the SyncUP API
+            #    requires; the raw ras/v3/token token is rejected 401 on data calls.
+            #    Ensure a persistent device-auth key (2nd RSA key) for the assertion.
+            from .pop import generate_device_key, load_private_key, private_key_to_pem
+
+            device_auth_pem = self._config.device_auth_private_key_pem
+            if not device_auth_pem:
+                device_auth_pem = private_key_to_pem(generate_device_key())
+                self._config.device_auth_private_key_pem = device_auth_pem
+                persisted["device_auth_private_key_pem"] = device_auth_pem
+            try:
+                device_auth_key = load_private_key(device_auth_pem)
+                swk_token = await async_nas_app_auth(
+                    session,
+                    base_url,
+                    dat=str(dat),
+                    device_id_b64=str(self._config.dat_device_id),
+                    rsa_private_key=key_material.rsa_private,
+                    device_auth_private_key=device_auth_key,
+                    user_id=str(minted.user_id or self._config.user_id),
+                    msisdn=str(minted.msisdn or ""),
+                    ban=str(minted.ban or ""),
+                    session_jwt=str(minted.session_jwt or ""),
+                )
+            except (RuntimeError, ValueError) as err:
+                raise SyncUpDriveAuthError(
+                    f"id_token swk upgrade via nas/v1/app/auth failed: {err}"
+                ) from err
+
+            self._config.token = swk_token
+            self._config.originator_token = swk_token
             self._config.sso_session_id = minted.sso_session_id
-            self._config.expires_at = minted.expires_at
+            self._config.expires_at = decode_jwt_exp(swk_token)
             self._pop_signer = None  # rebuilt lazily (key unchanged, but be safe)
             persisted.update(
                 {
-                    "token": minted.id_token,
-                    "originator_token": minted.id_token,
+                    "token": swk_token,
+                    "originator_token": swk_token,
                     "sso_session_id": minted.sso_session_id,
                 }
             )
+            # The SyncUP ``session-id`` rolls with each mint; adopt the new
+            # ``session_number`` and drop the (in-memory) participant key so the client
+            # refetches it against the fresh session on the next poll. participant_key
+            # is ephemeral session state — intentionally not persisted.
+            if minted.session_number and minted.session_number != self._config.session_id:
+                self._config.session_id = minted.session_number
+                self._config.participant_key = None
+                persisted["session_id"] = minted.session_number
             await self._persist_auth(persisted)
             return self._config.token
 
