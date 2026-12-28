@@ -814,3 +814,79 @@ async def test_async_eui_request_and_verify_otp(fake_session_cls, fake_response_
     verify_body = _json.loads(session.calls[2][2]["data"])
     assert verify_body["verificationPin"] != "123456"  # encrypted
     assert session.calls[2][1].endswith("/eui/v1/verifyOtp")
+
+
+def test_parse_sso_redirect_extracts_session():
+    import json as _json
+    import urllib.parse as _u
+
+    from custom_components.syncup_drive.tlife_auth import parse_sso_redirect
+
+    blob = _json.dumps(
+        {"access_token": "AT", "sso_session_id": "02.VERIFIED", "user_id": "U-9"}
+    )
+    loc = "https://localhost?access_token=" + _u.quote(blob) + "&state=false"
+    out = parse_sso_redirect(loc)
+    assert out["sso_session_id"] == "02.VERIFIED" and out["user_id"] == "U-9"
+    assert out["access_token"] == "AT"
+
+
+async def test_async_eui_sdk_form_submit_parses_redirect(fake_session_cls, fake_response_cls):
+    import json as _json
+    import urllib.parse as _u
+
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from custom_components.syncup_drive.tlife_auth import (
+        SDK_FORM_SUBMIT_POP_EHTS,
+        async_eui_sdk_form_submit,
+        build_sdk_form_submit_pop_body,
+    )
+
+    jwt = pytest.importorskip("jwt")
+    pop_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    verify_resp = {
+        "accessToken": "VERIFIED-ACCESS",
+        "scope": "openid",
+        "expiryDate": "Sat, 26 Dec 2026 08:03:07 GMT",
+        "tmobileid": "TMOID",
+        "userId": "uid:U-9",
+    }
+    # The PoP body excludes authorization/x-authorization/accept-language, in fixed order.
+    pop_body = build_sdk_form_submit_pop_body(verify_resp, trans_id="t_1")
+    assert list(pop_body.keys()) == [
+        "accessToken", "scope", "expiryDate", "tmobileId",
+        "userId", "redirectUri", "state", "transId",
+    ]
+    assert pop_body["tmobileId"] == "TMOID" and pop_body["redirectUri"] == "https://localhost"
+
+    redirect_blob = _json.dumps({"sso_session_id": "02.DONE", "access_token": "FINAL", "user_id": "uid:U-9"})
+    session = fake_session_cls(
+        [
+            fake_response_cls(
+                status=302,
+                headers={"location": "https://localhost?access_token=" + _u.quote(redirect_blob)},
+                json_data=None,
+            )
+        ]
+    )
+    verified = await async_eui_sdk_form_submit(
+        session,
+        "https://account.invalid",
+        verify_resp=verify_resp,
+        trans_id="t_1",
+        pop_private_key=pop_key,
+        guest_token="GUEST",
+    )
+    assert verified["sso_session_id"] == "02.DONE"
+
+    _m, url, kwargs = session.calls[0]
+    assert url.endswith("/ams/v1/sdk-form-submit")
+    assert kwargs["headers"]["content-type"] == "application/x-www-form-urlencoded"
+    form = kwargs["data"]
+    assert form["authorization"] == "Bearer GUEST"
+    assert "x-authorization" in form and form["accept-language"] == "en"
+    # the PoP signs accept-language + JSON.stringify(pop_body); ehts is the short set.
+    claims = jwt.decode(form["x-authorization"], options={"verify_signature": False})
+    assert claims["ehts"] == ";".join(SDK_FORM_SUBMIT_POP_EHTS)

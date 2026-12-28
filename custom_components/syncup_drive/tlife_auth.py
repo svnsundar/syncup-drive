@@ -1521,6 +1521,101 @@ async def async_eui_verify_otp(
     return payload
 
 
+def build_sdk_form_submit_pop_body(verify_resp: dict[str, Any], *, trans_id: str) -> dict[str, str]:
+    """The ``t.body`` object the sdk-form-submit PoP signs (order matters — it is
+    ``JSON.stringify``-d). Excludes ``authorization``/``x-authorization``/``accept-language``
+    (added to the form afterwards, not PoP-signed). Verified against the capture."""
+    return {
+        "accessToken": verify_resp.get("accessToken", ""),
+        "scope": verify_resp.get("scope", ""),
+        "expiryDate": verify_resp.get("expiryDate", ""),
+        "tmobileId": verify_resp.get("tmobileid", ""),
+        "userId": verify_resp.get("userId", ""),
+        "redirectUri": "https://localhost",
+        "state": "false",
+        "transId": trans_id,
+    }
+
+
+def parse_sso_redirect(location: str) -> dict[str, Any]:
+    """Parse the ``https://localhost?access_token=<JSON>&state=...`` sdk-form-submit
+    redirect into the verified session fields (``sso_session_id``, ``access_token``,
+    ``user_id`` …). The ``access_token`` query value is itself a JSON blob."""
+    import urllib.parse
+
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+    out: dict[str, Any] = {}
+    at = (q.get("access_token") or [None])[0]
+    if at:
+        try:
+            blob = json.loads(at)
+            if isinstance(blob, dict):
+                out.update(blob)
+        except (ValueError, TypeError):
+            out["access_token"] = at
+    for k in ("sso_session_id", "user_id", "state", "code"):
+        if k in q and k not in out:
+            out[k] = q[k][0]
+    return out
+
+
+async def async_eui_sdk_form_submit(
+    session: Any,
+    base_url: str,
+    *,
+    verify_resp: dict[str, Any],
+    trans_id: str,
+    pop_private_key: Any,
+    guest_token: str,
+    accept_language: str = "en",
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Final MFA hop: POST ``ams/v1/sdk-form-submit`` and parse its 302 to
+    ``https://localhost?...`` into the verified session (``sso_session_id`` bound to our
+    DAT). The PoP signs ``accept-language`` + ``JSON.stringify(body object)``; the form
+    adds ``authorization`` (guest bearer), ``x-authorization`` and ``accept-language``.
+    """
+    import aiohttp
+
+    pop_body = build_sdk_form_submit_pop_body(verify_resp, trans_id=trans_id)
+    pop_body_str = json.dumps(pop_body, separators=(",", ":"))
+    pop = build_eui_pop(
+        pop_private_key,
+        {"accept-language": accept_language},
+        pop_body_str,
+        ehts_fields=SDK_FORM_SUBMIT_POP_EHTS,
+    )
+    form = dict(pop_body)
+    form["authorization"] = "Bearer " + guest_token
+    form["x-authorization"] = pop
+    form["accept-language"] = accept_language
+
+    url = base_url.rstrip("/") + "/" + AMS_SDK_FORM_SUBMIT_PATH
+    async with session.post(
+        url,
+        data=form,
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "accept-language": accept_language,
+            "x-requested-with": "com.tmobile.tuesdays",
+            "origin": "https://account.t-mobile.com",
+        },
+        allow_redirects=False,
+        timeout=aiohttp.ClientTimeout(total=timeout),
+    ) as response:
+        status = response.status
+        resp_headers = getattr(response, "headers", None) or {}
+        location = resp_headers.get("location") or resp_headers.get("Location") or ""
+
+    verified = parse_sso_redirect(location)
+    if not verified.get("sso_session_id"):
+        raise RuntimeError(
+            f"sdk-form-submit did not yield an sso_session_id (HTTP {status}); "
+            f"redirect parsed keys: {sorted(verified)}"
+        )
+    return verified
+
+
 async def refresh_via_sso(
     session: Any,
     dat_base_url: str,
