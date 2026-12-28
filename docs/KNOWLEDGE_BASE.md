@@ -8,7 +8,7 @@
 > shapes) and [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md) (the
 > DAT + PoP crypto spec).
 >
-> **Last updated:** 2026-12-26.
+> **Last updated:** 2026-12-28.
 >
 > **Secrets hygiene (hard rule).** This file is committed and pushed to GitHub. It
 > contains **no** secrets — no tokens, DATs, `sso_session_id`/`user_id`, device UIDs,
@@ -274,27 +274,46 @@ are now **implemented and the PoP/ehts are byte-verified** against the capture:
   "ageSignal":"NA"}`), which uses its own `ehts` (`tlife.PROFILE_EHTS`) — no Syncup-Product,
   adds the `x-kyobi-*` identity set + `x-kyobi-childsessionid`.
 
-### 8b. The `swk` upgrade — the data-layer frontier (NOT yet complete)
+### 8b. The `swk` upgrade — now fully wired (2026-12-28)
 
 **The SyncUP gateway rejects (401) the raw `ras/v3/token` id_token.** The data calls use a
-**device-key-attested** id_token whose `amr` includes **`swk`**, minted by a further call:
+**device-key-attested** id_token whose `amr` includes **`swk`**, minted by a further call
+that is **now implemented end-to-end** (`tlife_auth.async_nas_app_auth`), with every field
+byte-verified against the 12.6.1 capture:
 
 - `POST brass.account.t-mobile.com/nas/v1/app/auth`, authed by the **DAT** (not an
-  id_token), PoP = **SyncUP-API flavour** (base64url `edts`, `hash:"Base64"` — *not* the hex
-  DatPop), `ehts` = `RAS_POP_EHTS` with `http-method` before `body` (`tlife_auth.NAS_POP_EHTS`,
-  byte-verified). Response `data.idTokens[0]["id_token.direct"]` is the `swk` token.
-- Its body needs, beyond app/device/oauthParams (`amr:"swkr swk"`): `device.cnf` (our PoP
-  public PEM), `device.deviceAuthPublicKey` (a **2nd generated RSA key**),
-  `device.deviceAssertion` (a **PS256** JWT, `iss:"ASDK"`, signed by the device-auth key over
-  `{iat,exp,msisdn,user_id,device_id,client_id:"TWorld",cnf}`), `user.sessionJWT` (from the
-  **ras/v3/token response body**), and `user.accountPicker.ban` + `msisdn` (from
-  **ras/v3/getProfile**).
+  id_token), `token-type-loa: loa0`, PoP = **SyncUP-API flavour** (base64url `edts`,
+  `hash:"Base64"` — *not* the hex DatPop), `ehts` = `RAS_POP_EHTS` with `http-method` before
+  `body` (`tlife_auth.NAS_POP_EHTS`, verified exact). Response
+  `data.idTokens[0]["id_token.direct"]` is the `swk` token (`amrStatus.{swkr,swk}` ==
+  `completed`).
+- Body (keys verified to match the capture exactly): `oauthParams` (`amr:"swkr swk"`),
+  `app` (`NAS_APP_META`), `device` (`NAS_DEVICE_META` + the three crypto fields below),
+  `user`.
+  - `device.cnf` = our **PoP public PEM** (`pop_public_pem`), **byte-identical to the DAT's
+    own `cnf` claim** (confirmed by fingerprint).
+  - `device.deviceAuthPublicKey` = SPKI PEM of a **2nd generated RSA key** (the "device-auth"
+    key), distinct from the PoP/`cnf` key. Generated once and **persisted**
+    (`CONF_DEVICE_AUTH_PRIVATE_KEY` / `AuthConfig.device_auth_private_key_pem`).
+  - `device.deviceAssertion` = a **PS256** JWT (`build_device_assertion`), header
+    `{alg:PS256,typ:JWT}`, claims **in order** `iat, exp(=iat+305), msisdn, user_id,
+    device_id, client_id:"TWorld", cnf, iss:"ASDK"`, where `cnf` = `base64(DER SPKI)` of the
+    device-auth key; **signed by the device-auth key** with RSASSA-PSS (MGF1-SHA256, salt
+    length **32**, pinned via `cryptography` not PyJWT — the server verifies the signature
+    against the embedded `cnf`).
+  - `user.sessionJWT` = the **top-level `sessionJWT` in the `ras/v3/token` response** (not a
+    separate call).
+  - `user.accountPicker.ban` + the assertion `msisdn` come from the **`access_token`'s
+    `accountPicker` claim** (`{ban, msisdn, bb}`) in the same `ras/v3/token` response (the
+    earlier §8b guess of `ras/v3/getProfile` was wrong — `getProfile` returns only
+    `firstName`; `msisdn` also equals the id_token `nonce` claim, used as a fallback).
 
-`tlife_auth.async_nas_app_auth` builds the call + correct PoP but **sends an incomplete
-body** (the device-attestation + sessionJWT + ban fields above are not wired yet), so the
-live call is still rejected. Implementing those — a device-auth keypair, the PS256
-assertion, capturing `sessionJWT`, and a `ras/v3/getProfile` call for ban/msisdn — is the
-remaining work for a working data poll. All are headless-reachable (no browser).
+`async_mint_id_token` now surfaces these inputs (`access_token`, `sessionJWT`, `user_id`,
+derived `ban`/`msisdn`) on `IdTokenResult`; `auth._async_refresh_tlife_pop` and both
+`config_flow` login paths generate/persist the device-auth key and feed them to
+`async_nas_app_auth`. All headless (no browser). **Still unverified live** (needs a fresh
+sso session + a non-throttled brass window — see §9); the request is complete and its
+structure/crypto are offline-verified against the capture.
 
 ---
 
@@ -321,10 +340,14 @@ remaining work for a working data poll. All are headless-reachable (no browser).
 - Any **fully HA/user-only end-to-end login** (no instrumented app). The 2FA still had to
   be completed in the patched app's webview; the browser-assisted paste (shipped design)
   bounced in a real browser.
-- The integration's **data-layer** calls against the live API. Partially built + live-tried
-  (2026-12-26): mint → session-id → profile bootstrap all run, PoP/ehts byte-verified, but
-  the dashboard/profile need the **`swk`-upgraded** id_token (§8b), whose `nas/v1/app/auth`
-  body is not fully wired yet — so no live vehicle poll has succeeded. §8b is the frontier.
+- The integration's **data-layer** calls against the live API. Mint → session-id → profile
+  bootstrap all run and PoP/ehts are byte-verified. The **`swk`-upgraded** id_token (§8b) is
+  now **fully wired and offline-verified** (nas body keys match the capture exactly; the
+  PS256 assertion, `cnf` binding, PoP ehts and ban/msisdn/sessionJWT sources are all
+  byte-checked against `flows.mitm`), but has **not been exercised live** yet — the next
+  live attempt needs a fresh verified sso session (§5/#1–2) and a non-throttled brass
+  window. Running `nas/v1/app/auth` live + confirming the dashboard returns the vehicle is
+  the remaining verification.
 
 **Decisive open questions (in priority order):**
 1. **ANSWERED YES (2026-12-26): a phone-captured verified `sso_session_id` mints an

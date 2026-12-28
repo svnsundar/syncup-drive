@@ -88,6 +88,7 @@ CONF_USER_ID: Final = "user_id"
 CONF_DAT: Final = "dat"  # 8-day device-attestation token (ras/v3/token authorization)
 CONF_DH_PRIVATE_KEY: Final = "dh_private_key"  # MODP group-14 DH key (Device_PK)
 CONF_DAT_DEVICE_ID: Final = "dat_device_id"  # base64 urn:gsma:imei x-device-id handle
+CONF_DEVICE_AUTH_PRIVATE_KEY: Final = "device_auth_private_key"  # swk deviceAssertion key
 
 # SyncUP data-call session material (obtained headlessly, PoP-signed on every call).
 CONF_SESSION_ID: Final = "session_id"  # ras/v3/token ``session_number`` resp header
@@ -129,6 +130,7 @@ TO_REDACT_CONFIG: Final[set[str]] = {
     CONF_DAT,
     CONF_DH_PRIVATE_KEY,
     CONF_DAT_DEVICE_ID,
+    CONF_DEVICE_AUTH_PRIVATE_KEY,
     CONF_SESSION_ID,
     CONF_PARTICIPANT_KEY,
     CONF_KYOBI_DEVICE_ID,

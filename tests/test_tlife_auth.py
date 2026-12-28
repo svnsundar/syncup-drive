@@ -97,6 +97,80 @@ def test_extract_id_token_reads_direct_not_access_token():
     assert extract_sso_session({}) is None
 
 
+def test_extract_account_identity_from_access_token_and_nonce():
+    from custom_components.syncup_drive.tlife_auth import extract_account_identity
+
+    def seg(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    access = f"{seg({'alg': 'RS256'})}.{seg({'accountPicker': {'ban': '111', 'msisdn': '222'}})}.s"
+    ban, msisdn = extract_account_identity(access)
+    assert ban == "111" and msisdn == "222"
+
+    # No accountPicker -> msisdn falls back to the id_token ``nonce`` claim.
+    bare = f"{seg({'alg': 'RS256'})}.{seg({'sub': 'x'})}.s"
+    idt = f"{seg({'alg': 'RS256'})}.{seg({'nonce': '333'})}.s"
+    ban2, msisdn2 = extract_account_identity(bare, idt)
+    assert ban2 is None and msisdn2 == "333"
+    assert extract_account_identity(None, None) == (None, None)
+
+
+def test_build_device_assertion_ps256_and_cnf_binding():
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    from custom_components.syncup_drive.tlife_auth import build_device_assertion
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    tok = build_device_assertion(
+        key, msisdn="5551234567", user_id="U-9", device_id="DEV", now=1_000_000
+    )
+    h, p, _ = tok.split(".")
+    hdr = json.loads(base64.urlsafe_b64decode(h + "==="))
+    claims = json.loads(base64.urlsafe_b64decode(p + "==="))
+    assert hdr == {"alg": "PS256", "typ": "JWT"}
+    # Claim set + order mirrors the capture.
+    assert list(claims.keys()) == [
+        "iat", "exp", "msisdn", "user_id", "device_id", "client_id", "cnf", "iss"
+    ]
+    assert claims["iss"] == "ASDK" and claims["client_id"] == "TWorld"
+    assert claims["exp"] - claims["iat"] == 305
+    # cnf is base64(DER SPKI) of the signing key; signature verifies (PSS salt 32).
+    der = key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    assert claims["cnf"] == base64.b64encode(der).decode()
+    key.public_key().verify(
+        base64.urlsafe_b64decode(tok.split(".")[2] + "==="),
+        ".".join(tok.split(".")[:2]).encode(),
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32),
+        hashes.SHA256(),
+    )
+
+
+async def test_async_nas_app_auth_rejects_missing_identity():
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from custom_components.syncup_drive.tlife_auth import async_nas_app_auth
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with pytest.raises(RuntimeError, match="missing required identity"):
+        await async_nas_app_auth(
+            object(),  # session never used — guard fires first
+            "https://brass.example",
+            dat=_jwt(2000000000),
+            device_id_b64="dev",
+            rsa_private_key=key,
+            device_auth_private_key=key,
+            user_id="U-1",
+            msisdn="",  # missing -> guard
+            ban="",
+            session_jwt="",
+        )
+
+
 def test_build_dat_pop_formula_and_header():
     import hashlib
 
@@ -143,6 +217,14 @@ async def test_async_mint_id_token_posts_datpop_and_extracts(
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     dat = _jwt(2000000000)
     id_token = _jwt(1700003600)
+
+    def _seg(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    access_token = (
+        f"{_seg({'alg': 'RS256'})}."
+        f"{_seg({'accountPicker': {'ban': '987654321', 'msisdn': '5559998888'}})}.s"
+    )
     session = fake_session_cls(
         [
             fake_response_cls(
@@ -150,7 +232,9 @@ async def test_async_mint_id_token_posts_datpop_and_extracts(
                 json_data={
                     "id_tokens": [{"id_token.direct": id_token}],
                     "sso_session_id": "rolled-sso",
-                    "access_token": _jwt(1700003600),
+                    "access_token": access_token,
+                    "sessionJWT": "the-session-jwt",
+                    "user_id": "U-canonical",
                 },
             )
         ]
@@ -168,6 +252,12 @@ async def test_async_mint_id_token_posts_datpop_and_extracts(
 
     assert result.id_token == id_token
     assert result.sso_session_id == "rolled-sso"  # rolled value, not the seed
+    # The mint surfaces the swk-upgrade inputs from the same ras/v3/token response.
+    assert result.access_token == access_token
+    assert result.session_jwt == "the-session-jwt"
+    assert result.user_id == "U-canonical"  # canonical id from the response, not the seed
+    assert result.ban == "987654321"
+    assert result.msisdn == "5559998888"
 
     method, url, kwargs = session.calls[0]
     assert method == "POST" and url.endswith("/ras/v3/token")
@@ -219,6 +309,8 @@ async def test_tlife_pop_headless_self_refresh_end_to_end():
     def _group():
         return dh.DHParameterNumbers(T.MODP_GROUP14_P, T.MODP_GROUP14_G)
 
+    nas_bodies: list = []
+
     class _CombinedBrass:
         def __init__(self):
             self._priv = {}
@@ -250,14 +342,31 @@ async def test_tlife_pop_headless_self_refresh_end_to_end():
                 assert kw.get("data") is not None and kw.get("json") is None
                 assert kw["headers"]["authorization"].count(".") == 2  # the DAT
                 assert kw["headers"]["x-authorization"]  # DatPop
+                # The swk upgrade sources ban/msisdn/sessionJWT from this response.
+                access_token = (
+                    f"{_seg({'alg': 'RS256'})}."
+                    f"{_seg({'exp': 1700003600, 'accountPicker': {'ban': '123456789', 'msisdn': '5551234567'}})}.s"
+                )
                 return _Resp(200, {
                     "id_tokens": [{"id_token.direct": id_token}],
                     "sso_session_id": "rolled",
+                    "access_token": access_token,
+                    "sessionJWT": "session-jwt-value",
+                    "user_id": "U-canonical",
                 })
             if url.endswith("/nas/v1/app/auth"):
                 assert kw.get("data") is not None and kw.get("json") is None
                 assert kw["headers"]["authorization"].count(".") == 2  # the DAT
                 assert kw["headers"]["x-authorization"]  # DatPop (incl. http-method)
+                nas_body = json.loads(kw["data"])
+                nas_bodies.append(nas_body)
+                assert nas_body["oauthParams"]["amr"] == "swkr swk"
+                dev = nas_body["device"]
+                assert dev["cnf"].startswith("-----BEGIN PUBLIC KEY-----")
+                assert dev["deviceAuthPublicKey"].startswith("-----BEGIN PUBLIC KEY-----")
+                assert dev["deviceAssertion"].count(".") == 2
+                assert nas_body["user"]["sessionJWT"] == "session-jwt-value"
+                assert nas_body["user"]["accountPicker"]["ban"] == "123456789"
                 return _Resp(200, {
                     "status": 200,
                     "data": {"idTokens": [{"id_token.direct": swk_token}]},
@@ -289,6 +398,28 @@ async def test_tlife_pop_headless_self_refresh_end_to_end():
     assert persisted["token"] == swk_token
     assert persisted["sso_session_id"] == "rolled"
     assert "dat" in persisted
+    # The swk device-auth key is generated once and persisted for reuse across restarts.
+    assert cfg.device_auth_private_key_pem
+    assert "device_auth_private_key_pem" in persisted
+
+    # The deviceAssertion is a PS256 JWT signed by the device-auth key over the identity
+    # claims, with cnf = base64(DER) of that same key (verified against the capture shape).
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    assertion = nas_bodies[0]["device"]["deviceAssertion"]
+    hdr = json.loads(base64.urlsafe_b64decode(assertion.split(".")[0] + "==="))
+    claims = json.loads(base64.urlsafe_b64decode(assertion.split(".")[1] + "==="))
+    assert hdr == {"alg": "PS256", "typ": "JWT"}
+    assert claims["iss"] == "ASDK" and claims["client_id"] == "TWorld"
+    assert claims["msisdn"] == "5551234567" and claims["user_id"] == "U-canonical"
+    auth_pub = serialization.load_der_public_key(base64.b64decode(claims["cnf"]))
+    auth_pub.verify(
+        base64.urlsafe_b64decode(assertion.split(".")[2] + "==="),
+        ".".join(assertion.split(".")[:2]).encode(),
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32),
+        hashes.SHA256(),
+    )
 
 
 def test_ras_device_is_snake_case_with_device_ids():

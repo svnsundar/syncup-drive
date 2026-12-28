@@ -40,6 +40,7 @@ from .const import (
     CONF_BASE_URL,
     CONF_DAT,
     CONF_DAT_DEVICE_ID,
+    CONF_DEVICE_AUTH_PRIVATE_KEY,
     CONF_DH_PRIVATE_KEY,
     CONF_MODE,
     CONF_NAME,
@@ -62,6 +63,7 @@ from .const import (
     TLIFE_BASE_URL,
     TLIFE_DAT_BASE_URL,
 )
+from .pop import generate_device_key, load_private_key, private_key_to_pem
 from .tlife_auth import (
     RasLoginError,
     async_mint_id_token,
@@ -253,6 +255,11 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 dat=prov.dat,
                 device_id_b64=prov.device_id_b64,
                 rsa_private_key=key_material.rsa_private,
+                device_auth_private_key=load_private_key(self._device_auth_pem()),
+                user_id=minted.user_id or user_id,
+                msisdn=minted.msisdn or "",
+                ban=minted.ban or "",
+                session_jwt=minted.session_jwt or "",
             )
         except DatProvisionError as err:
             _LOGGER.warning("SyncUP DRIVE device-key self-provisioning failed: %s", err)
@@ -388,6 +395,11 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                         dat=self._pending[CONF_DAT],
                         device_id_b64=self._pending[CONF_DAT_DEVICE_ID],
                         rsa_private_key=rsa_private,
+                        device_auth_private_key=load_private_key(self._device_auth_pem()),
+                        user_id=minted.user_id or user_id,
+                        msisdn=minted.msisdn or "",
+                        ban=minted.ban or "",
+                        session_jwt=minted.session_jwt or "",
                     )
                 except (RuntimeError, ValueError) as err:
                     _LOGGER.warning(
@@ -451,6 +463,22 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
                 except DatProvisionError:
                     pass
         return DeviceKeyMaterial.generate()
+
+    def _device_auth_pem(self) -> str:
+        """Reuse a stored swk device-auth key (reauth), else generate + stage a fresh one.
+
+        This is the 2nd RSA key that PS256-signs the ``deviceAssertion`` for the
+        nas/v1/app/auth swk upgrade. It is attestation material (not the PoP/``cnf``
+        key), so regenerating is harmless; persisting keeps it stable across reauths.
+        """
+        if self._reauth_entry is not None:
+            stored = self._reauth_entry.data.get(CONF_DEVICE_AUTH_PRIVATE_KEY)
+            if stored:
+                self._pending[CONF_DEVICE_AUTH_PRIVATE_KEY] = str(stored)
+                return str(stored)
+        pem = private_key_to_pem(generate_device_key())
+        self._pending[CONF_DEVICE_AUTH_PRIVATE_KEY] = pem
+        return pem
 
     # --- reauth ------------------------------------------------------------------
 

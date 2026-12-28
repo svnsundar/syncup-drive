@@ -71,6 +71,10 @@ class AuthConfig:
     user_id: str | None = None
     dat_device_id: str | None = None
     dat_base_url: str | None = None
+    # A 2nd RSA key (distinct from the PoP/``cnf`` key) that PS256-signs the
+    # ``deviceAssertion`` for the nas/v1/app/auth ``swk`` upgrade. Generated once and
+    # persisted; it is attestation material, not bound into the DAT ``cnf``.
+    device_auth_private_key_pem: str | None = None
 
     # --- SyncUP data-call session identity (headless) ---
     # ``session_id`` is the ras/v3/token ``session_number`` response header (rolls with
@@ -355,13 +359,27 @@ class SyncUpDriveAuthManager:
 
             # 3. Upgrade to the device-key-attested (swk) id_token the SyncUP API
             #    requires; the raw ras/v3/token token is rejected 401 on data calls.
+            #    Ensure a persistent device-auth key (2nd RSA key) for the assertion.
+            from .pop import generate_device_key, load_private_key, private_key_to_pem
+
+            device_auth_pem = self._config.device_auth_private_key_pem
+            if not device_auth_pem:
+                device_auth_pem = private_key_to_pem(generate_device_key())
+                self._config.device_auth_private_key_pem = device_auth_pem
+                persisted["device_auth_private_key_pem"] = device_auth_pem
             try:
+                device_auth_key = load_private_key(device_auth_pem)
                 swk_token = await async_nas_app_auth(
                     session,
                     base_url,
                     dat=str(dat),
                     device_id_b64=str(self._config.dat_device_id),
                     rsa_private_key=key_material.rsa_private,
+                    device_auth_private_key=device_auth_key,
+                    user_id=str(minted.user_id or self._config.user_id),
+                    msisdn=str(minted.msisdn or ""),
+                    ban=str(minted.ban or ""),
+                    session_jwt=str(minted.session_jwt or ""),
                 )
             except (RuntimeError, ValueError) as err:
                 raise SyncUpDriveAuthError(

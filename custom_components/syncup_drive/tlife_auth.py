@@ -150,7 +150,14 @@ NAS_DEVICE_META: dict[str, Any] = {
     "deviceLanguage": "en",
     "appBuild": "12.6.1",
     "deviceModel": "Pixel 7",
+    "asdkVersion": "11.21.5",
+    "manufacturer": "Google",
+    "language": "en",
+    "fcmId": "",
 }
+
+# deviceAssertion lifetime: the capture signs iat/exp 305 s apart (iss "ASDK", PS256).
+NAS_ASSERTION_TTL_SECONDS = 305
 
 # The ras/v3/token ``device`` object uses a DIFFERENT (snake_case) schema than the
 # DAT endpoints' camelCase block — verbatim from the capture. Sending the camelCase
@@ -253,6 +260,71 @@ def extract_sso_session(payload: Any) -> str | None:
     return None
 
 
+def extract_access_token(payload: Any) -> str | None:
+    """Return the top-level ``access_token`` from a ``ras/v3/token`` response.
+
+    This is *not* the API credential (it lacks ``cnf``), but it carries the
+    ``accountPicker`` claim (ban + msisdn) the nas/v1/app/auth swk upgrade needs.
+    """
+    if isinstance(payload, dict):
+        value = payload.get("access_token")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def extract_session_jwt(payload: Any) -> str | None:
+    """Return the top-level ``sessionJWT`` from a ``ras/v3/token`` response.
+
+    Passed verbatim as ``user.sessionJWT`` in the nas/v1/app/auth swk-upgrade body.
+    """
+    if isinstance(payload, dict):
+        value = payload.get("sessionJWT")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _jwt_claims(token: str | None) -> dict[str, Any]:
+    """Decode a JWT's payload claims (unverified), or ``{}`` if unavailable."""
+    if not token or not isinstance(token, str):
+        return {}
+    raw = token[7:] if token.lower().startswith("bearer ") else token
+    parts = raw.split(".")
+    if len(parts) < 2:
+        return {}
+    try:
+        claims = _b64url_json(parts[1])
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def extract_account_identity(
+    access_token: str | None, id_token: str | None = None
+) -> tuple[str | None, str | None]:
+    """Return ``(ban, msisdn)`` for the swk upgrade from the mint response tokens.
+
+    ``ban`` + ``msisdn`` live in the ``access_token``'s ``accountPicker`` claim
+    (``{ban, msisdn, bb}``); ``msisdn`` also equals the ``id_token`` ``nonce`` claim,
+    used as a fallback. Both feed nas/v1/app/auth (``user.accountPicker.ban`` and the
+    device assertion's ``msisdn``). Verified against the 12.6.1 capture.
+    """
+    ban: str | None = None
+    msisdn: str | None = None
+    picker = _jwt_claims(access_token).get("accountPicker")
+    if isinstance(picker, dict):
+        if isinstance(picker.get("ban"), str) and picker["ban"]:
+            ban = picker["ban"]
+        if isinstance(picker.get("msisdn"), str) and picker["msisdn"]:
+            msisdn = picker["msisdn"]
+    if msisdn is None:
+        nonce = _jwt_claims(id_token).get("nonce")
+        if isinstance(nonce, str) and nonce:
+            msisdn = nonce
+    return ban, msisdn
+
+
 def build_sso_refresh_body(
     sso_session_id: str,
     user_id: str,
@@ -344,7 +416,13 @@ def _ras_headers(device_id_b64: str, dat: str, *, trans_id: str) -> dict[str, st
 
 @dataclass
 class IdTokenResult:
-    """Outcome of a headless id_token mint."""
+    """Outcome of a headless id_token mint.
+
+    Beyond the 1-hour id_token, the mint surfaces the inputs the nas/v1/app/auth swk
+    upgrade needs (all from the same ``ras/v3/token`` response): the ``access_token``
+    (carries ``accountPicker``), the ``sessionJWT``, the canonical ``user_id``, and the
+    derived ``ban`` / ``msisdn``.
+    """
 
     id_token: str
     sso_session_id: str
@@ -352,6 +430,12 @@ class IdTokenResult:
     # The ``session_number`` response header, used as the ``session-id`` header
     # (PoP-signed) on every SyncUP data call. None if the server omitted it.
     session_number: str | None = None
+    # Inputs for the nas/v1/app/auth swk upgrade (see :func:`async_nas_app_auth`).
+    access_token: str | None = None
+    session_jwt: str | None = None
+    user_id: str | None = None
+    ban: str | None = None
+    msisdn: str | None = None
 
 
 async def async_mint_id_token(
@@ -416,11 +500,19 @@ async def async_mint_id_token(
         raise RuntimeError(
             f"ras/v3/token id_token mint failed (HTTP {status}): {_response_detail(payload)}"
         )
+    access_token = extract_access_token(payload)
+    ban, msisdn = extract_account_identity(access_token, id_token)
+    resp_user_id = payload.get("user_id") if isinstance(payload, dict) else None
     return IdTokenResult(
         id_token=id_token,
         sso_session_id=extract_sso_session(payload) or sso_session_id,
         expires_at=decode_jwt_exp(id_token),
         session_number=session_number,
+        access_token=access_token,
+        session_jwt=extract_session_jwt(payload),
+        user_id=resp_user_id if isinstance(resp_user_id, str) and resp_user_id else user_id,
+        ban=ban,
+        msisdn=msisdn,
     )
 
 
@@ -443,6 +535,62 @@ def extract_nas_id_token(payload: Any) -> str | None:
     return None
 
 
+def build_device_assertion(
+    device_auth_private_key: Any,
+    *,
+    msisdn: str,
+    user_id: str,
+    device_id: str,
+    client_id: str = "TWorld",
+    ttl: int = NAS_ASSERTION_TTL_SECONDS,
+    now: int | None = None,
+) -> str:
+    """Build the PS256 ``deviceAssertion`` JWT, signed by the device-auth key.
+
+    Reproduces the T-Life capture byte-for-byte: header ``{"alg":"PS256","typ":"JWT"}``;
+    claims ``iat, exp, msisdn, user_id, device_id, client_id, cnf, iss`` in that order,
+    where ``cnf`` is ``base64(DER SubjectPublicKeyInfo)`` of the device-auth public key
+    and ``iss`` is ``"ASDK"``. The signature is RSASSA-PSS (MGF1-SHA256, salt length 32),
+    which the gateway verifies against the embedded ``cnf`` key. Done with ``cryptography``
+    primitives (not PyJWT) so the PSS salt length is pinned to match the capture.
+    """
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    der = device_auth_private_key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    cnf = base64.b64encode(der).decode("ascii")
+    issued = int(now if now is not None else time.time())
+    header = {"alg": "PS256", "typ": "JWT"}
+    claims = {
+        "iat": issued,
+        "exp": issued + int(ttl),
+        "msisdn": msisdn,
+        "user_id": user_id,
+        "device_id": device_id,
+        "client_id": client_id,
+        "cnf": cnf,
+        "iss": "ASDK",
+    }
+
+    def _seg(obj: Any) -> str:
+        return (
+            base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+
+    signing_input = (_seg(header) + "." + _seg(claims)).encode("ascii")
+    signature = device_auth_private_key.sign(
+        signing_input,
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32),
+        hashes.SHA256(),
+    )
+    sig_seg = base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
+    return signing_input.decode("ascii") + "." + sig_seg
+
+
 async def async_nas_app_auth(
     session: Any,
     dat_base_url: str,
@@ -450,6 +598,11 @@ async def async_nas_app_auth(
     dat: str,
     device_id_b64: str,
     rsa_private_key: Any,
+    device_auth_private_key: Any,
+    user_id: str,
+    msisdn: str,
+    ban: str,
+    session_jwt: str,
     scope: str = DEFAULT_SCOPE,
     client_id: str = "TWorld",
     timeout: float = 15.0,
@@ -457,21 +610,55 @@ async def async_nas_app_auth(
     """Upgrade to the device-key-attested (``swk``) id_token the SyncUP API requires.
 
     Call AFTER :func:`async_mint_id_token` has bound the self-provisioned DAT to the
-    session. Authed by the DAT + the SyncUP-flavour PoP (``NAS_POP_EHTS``); returns the
-    ``swk`` id_token (``amr`` includes ``swk``) used as the SyncUP ``authorization`` — the
-    raw ras/v3/token token (no ``swk``) is rejected 401 on the profile/dashboard calls.
+    session; pass that mint's ``user_id`` / ``ban`` / ``msisdn`` / ``session_jwt``.
+    Authed by the DAT + the SyncUP-flavour PoP (``NAS_POP_EHTS``); returns the ``swk``
+    id_token (``amr`` includes ``swk``) used as the SyncUP ``authorization`` — the raw
+    ras/v3/token token (no ``swk``) is rejected 401 on the profile/dashboard calls.
 
-    INCOMPLETE — the ``swk`` upgrade's device-attestation inputs are not yet wired (see
-    KNOWLEDGE_BASE §8 "swk upgrade"). The captured body also carries, under ``device``,
-    ``cnf`` (our PoP public key), ``deviceAuthPublicKey`` (a 2nd generated RSA key) and
-    ``deviceAssertion`` (a PS256 JWT, ``iss:"ASDK"``, signed by that device-auth key over
-    ``{msisdn,user_id,device_id,client_id,cnf}``), and under ``user`` the ``sessionJWT``
-    (from the ras/v3/token response) and ``accountPicker.ban`` + ``msisdn`` (from
-    ras/v3/getProfile). Until those are added, the live gateway rejects this call.
+    The body carries, under ``device``: ``cnf`` (our PoP public PEM, identical to the
+    DAT's ``cnf``), ``deviceAuthPublicKey`` (``device_auth_private_key``'s public PEM) and
+    ``deviceAssertion`` (:func:`build_device_assertion`); and under ``user``:
+    ``sessionJWT`` and ``accountPicker.ban``. All inputs are byte-verified against the
+    12.6.1 capture (see KNOWLEDGE_BASE §8b).
     """
     import aiohttp
+    from cryptography.hazmat.primitives import serialization
+
+    from .tlife_dat import pop_public_pem
+
+    missing = [
+        name
+        for name, value in (
+            ("user_id", user_id),
+            ("msisdn", msisdn),
+            ("ban", ban),
+            ("session_jwt", session_jwt),
+        )
+        if not value
+    ]
+    if missing:
+        raise RuntimeError(
+            "nas/v1/app/auth swk upgrade is missing required identity inputs: "
+            + ", ".join(missing)
+            + " (expected from the ras/v3/token mint response)"
+        )
 
     trans_id = str(uuid.uuid4())
+    device_auth_public_pem = (
+        device_auth_private_key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        .decode("ascii")
+        .rstrip("\n")
+    )
+    device_assertion = build_device_assertion(
+        device_auth_private_key,
+        msisdn=msisdn,
+        user_id=user_id,
+        device_id=device_id_b64,
+        client_id=client_id,
+    )
     body_obj = {
         "transId": trans_id,
         "oauthParams": {
@@ -495,7 +682,17 @@ async def async_nas_app_auth(
             "appMainCycleId": str(uuid.uuid4()),
             "appChildCycleId": str(uuid.uuid4()),
         },
-        "device": {**NAS_DEVICE_META, "deviceId": device_id_b64},
+        "device": {
+            **NAS_DEVICE_META,
+            "deviceId": device_id_b64,
+            "cnf": pop_public_pem(rsa_private_key),
+            "deviceAssertion": device_assertion,
+            "deviceAuthPublicKey": device_auth_public_pem,
+        },
+        "user": {
+            "sessionJWT": session_jwt,
+            "accountPicker": {"ban": ban},
+        },
     }
     body_str = json.dumps(body_obj, separators=(",", ":"))
 

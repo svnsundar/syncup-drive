@@ -26,6 +26,7 @@ from .const import (
     CONF_BASE_URL,
     CONF_DAT,
     CONF_DAT_DEVICE_ID,
+    CONF_DEVICE_AUTH_PRIVATE_KEY,
     CONF_DH_PRIVATE_KEY,
     CONF_HEADERS,
     CONF_KYOBI_DEVICE_ID,
@@ -186,6 +187,10 @@ async def async_setup_entry(
         user_id=str(_get_setting(entry, CONF_USER_ID, "") or "").strip() or None,
         dat_device_id=(
             str(_get_setting(entry, CONF_DAT_DEVICE_ID, "") or "").strip() or None
+        ),
+        device_auth_private_key_pem=(
+            str(_get_setting(entry, CONF_DEVICE_AUTH_PRIVATE_KEY, "") or "").strip()
+            or None
         ),
         dat_base_url=TLIFE_DAT_BASE_URL,
         session_id=str(_get_setting(entry, CONF_SESSION_ID, "") or "").strip() or None,
