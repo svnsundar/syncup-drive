@@ -373,6 +373,139 @@ def datpop_edts(ehts_fields: tuple[str, ...] | list[str], values: dict[str, str]
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
+# --- eui/v1 MFA (route H2) primitives ---------------------------------------
+# The second factor is an encrypted eui/v1 API flow (see KNOWLEDGE_BASE "The eui/v1
+# MFA protocol"). These are the two fully-known building blocks: the guest token the
+# eui calls are bearer-authed with, and the RSA field-encryptor they use.
+TLIFE_GUEST_AUTH_URL = "https://adn.t-mobile.com/guest-auth/prd01/guest/v1/tokens"
+EUI_GUEST_CLIENT_ID = "SIDWeb"
+
+
+def rsa_pkcs1v15_encrypt(plaintext: str, public_key_pem: str) -> str:
+    """Encrypt ``plaintext`` for the eui ``serverPubKey`` exactly as the SDK does.
+
+    Reproduces ``com.tmobile.commonssdk.utils.RSAEncryption.encryptString``:
+    ``RSA/ECB/PKCS1Padding`` (PKCS#1 v1.5) over the UTF-8 bytes, standard base64 out.
+    PKCS#1 v1.5 randomises padding, so each call's ciphertext differs (matches the
+    capture, where ``loginHint`` differs per request). The key is a PEM
+    SubjectPublicKeyInfo as returned in the eui ``serverPubKey`` field.
+    """
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+    key = public_key_pem
+    if "BEGIN" not in key:  # bare base64 DER -> wrap as PEM
+        key = "-----BEGIN PUBLIC KEY-----\n" + key + "\n-----END PUBLIC KEY-----\n"
+    pub = load_pem_public_key(key.encode("ascii"))
+    ct = pub.encrypt(plaintext.encode("utf-8"), padding.PKCS1v15())
+    return base64.b64encode(ct).decode("ascii")
+
+
+@dataclass
+class GuestTokenResult:
+    """The SIDWeb guest token the eui/v1 OTP calls are bearer-authed with."""
+
+    access_token: str
+    id_token: str | None = None
+    refresh_token: str | None = None
+    expires_in: int | None = None
+
+
+async def async_guest_token(
+    session: Any,
+    *,
+    cnf_public_pem: str,
+    url: str = TLIFE_GUEST_AUTH_URL,
+    client_id: str = EUI_GUEST_CLIENT_ID,
+    timeout: float = 15.0,
+) -> GuestTokenResult:
+    """Mint a cnf-bound SIDWeb guest token (``guest-auth/.../guest/v1/tokens``).
+
+    No auth; the body is just ``{"cnf": <our RSA public PEM>, "client_id": "SIDWeb"}``.
+    The returned ``access_token`` (iss ``api.t-mobile.com/oauth2/v6``, ``app_typ:guest``)
+    is the bearer for ``eui/v1/initSession|sendOtp|verifyOtp``.
+    """
+    import aiohttp
+
+    body = {"cnf": cnf_public_pem, "client_id": client_id}
+    try:
+        async with session.post(
+            url,
+            json=body,
+            headers={"content-type": "application/json", "accept": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as response:
+            status = response.status
+            payload = await response.json(content_type=None)
+    except TimeoutError as err:
+        raise RuntimeError("Timed out minting the SIDWeb guest token") from err
+
+    access = payload.get("access_token") if isinstance(payload, dict) else None
+    if status != 200 or not access:
+        raise RuntimeError(
+            f"guest-auth token mint failed (HTTP {status}): {_response_detail(payload)}"
+        )
+    return GuestTokenResult(
+        access_token=access,
+        id_token=payload.get("id_token"),
+        refresh_token=payload.get("refresh_token"),
+        expires_in=payload.get("expires_in"),
+    )
+
+
+# The eui PoP signs a short header set + body with a base64url(sha256) edts and carries
+# v/jti claims (verified against the capture). initSession/sendOtp/verifyOtp share one set;
+# ams/v1/sdk-form-submit uses a shorter one.
+EUI_POP_EHTS: tuple[str, ...] = (
+    "accept-language",
+    "language-pref",
+    "application-id",
+    "x-das-tracking-id",
+    "body",
+)
+SDK_FORM_SUBMIT_POP_EHTS: tuple[str, ...] = ("accept-language", "body")
+
+
+def eui_pop_edts(ehts_fields: tuple[str, ...] | list[str], values: dict[str, str]) -> str:
+    """eui ``edts``: **base64url**(sha256(concat of values)), no padding (verified)."""
+    lut = {k.lower(): v for k, v in values.items()}
+    joined = "".join(lut.get(f.lower(), "") for f in ehts_fields)
+    digest = hashlib.sha256(joined.encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def build_eui_pop(
+    rsa_private_key: Any,
+    headers: dict[str, str],
+    body: str,
+    *,
+    ehts_fields: tuple[str, ...] | list[str] = EUI_POP_EHTS,
+    ttl: int = RAS_POP_TTL_SECONDS,
+    now: int | None = None,
+) -> str:
+    """Sign the eui ``x-authorization`` PoP (RS256; ``v``/``jti`` claims, b64url ``edts``).
+
+    Signed by the **cnf/clientPubKey** private key (the key the guest token is bound to),
+    proving possession. ``headers`` must carry a value for every ``ehts`` field except
+    ``body``. Distinct from :func:`build_dat_pop` (hex ``edts``, no ``v``/``jti``).
+    """
+    import jwt as _pyjwt
+
+    fields = list(ehts_fields)
+    values: dict[str, str] = dict(headers)
+    values["body"] = body
+    issued = int(now if now is not None else time.time())
+    claims = {
+        "iat": issued,
+        "exp": issued + int(ttl),
+        "v": 1,
+        "jti": str(uuid.uuid4()),
+        "ehts": ";".join(fields),
+        "edts": eui_pop_edts(fields, values),
+    }
+    return _pyjwt.encode(claims, rsa_private_key, algorithm="RS256", headers={"typ": "JWT"})
+
+
 def build_dat_pop(
     rsa_private_key: Any,
     headers: dict[str, str],
@@ -535,6 +668,23 @@ def extract_nas_id_token(payload: Any) -> str | None:
     return None
 
 
+def extract_amr_status(payload: Any) -> dict[str, Any]:
+    """Return ``data.amrStatus`` from a ``nas/v1/app/auth`` reply, or ``{}``.
+
+    The gateway reports per-method authentication-method-reference results here; a
+    successful software-key upgrade shows ``{"swkr": {"status": "completed"}, "swk":
+    {"status": "completed"}}``. Diagnostic only — the id_token's own ``amr`` claim is
+    the binding signal — but it is the field the live swk verification checks (§8b/§9).
+    """
+    if isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, dict):
+            status = data.get("amrStatus")
+            if isinstance(status, dict):
+                return status
+    return {}
+
+
 def build_device_assertion(
     device_auth_private_key: Any,
     *,
@@ -606,6 +756,7 @@ async def async_nas_app_auth(
     scope: str = DEFAULT_SCOPE,
     client_id: str = "TWorld",
     timeout: float = 15.0,
+    details: dict[str, Any] | None = None,
 ) -> str:
     """Upgrade to the device-key-attested (``swk``) id_token the SyncUP API requires.
 
@@ -620,6 +771,11 @@ async def async_nas_app_auth(
     ``deviceAssertion`` (:func:`build_device_assertion`); and under ``user``:
     ``sessionJWT`` and ``accountPicker.ban``. All inputs are byte-verified against the
     12.6.1 capture (see KNOWLEDGE_BASE §8b).
+
+    When ``details`` is given, it is populated with the raw response for diagnostics —
+    ``{"http_status", "amr_status", "payload"}`` — even on failure (the live swk
+    verification reads ``amr_status`` to confirm ``swkr``/``swk`` are ``completed``).
+    Production callers omit it and get just the upgraded id_token.
     """
     import aiohttp
     from cryptography.hazmat.primitives import serialization
@@ -697,6 +853,20 @@ async def async_nas_app_auth(
     body_str = json.dumps(body_obj, separators=(",", ":"))
 
     headers = _ras_headers(device_id_b64, dat, trans_id=trans_id)
+    # nas authenticates the DAT as a **Bearer** token: ``authorization: "Bearer <DAT>"``
+    # (``x-auth-originator`` stays the bare DAT). This is nas-specific — ras/v3/token sends
+    # the bare DAT in both. Sending the bare DAT here is rejected HTTP 401 "Security-1001
+    # Unauthorized" (observed live 2026-12-28); the "Bearer " prefix is verified against the
+    # 12.6.1 capture. The PoP below signs over this exact ``authorization`` value.
+    headers["authorization"] = "Bearer " + dat
+    # Match the capture's nas request exactly: the app reports device permissions as
+    # granted here (the ras calls send "false"; both are PoP-self-consistent, but nas is
+    # attestation, so mirror the working request to remove any server-side variable). These
+    # feed the PoP edts, so set them before signing. Forge-able app-identity values.
+    headers["device-push-permission"] = "true"
+    headers["device-bio-permission"] = "true"
+    headers["device-location-permission"] = "true"
+    headers["accept-encoding"] = "gzip"
     # nas uses the SyncUP-API PoP (base64url edts, hash:"Base64"), not the hex DatPop.
     from .pop import PopSigner
 
@@ -720,6 +890,13 @@ async def async_nas_app_auth(
             payload = await response.json(content_type=None)
     except TimeoutError as err:
         raise RuntimeError("Timed out upgrading id_token via nas/v1/app/auth") from err
+
+    if details is not None:
+        details["http_status"] = status
+        details["amr_status"] = extract_amr_status(payload)
+        details["payload"] = payload
+        resp_headers = getattr(response, "headers", None) or {}
+        details["response_headers"] = dict(resp_headers)
 
     id_token = extract_nas_id_token(payload)
     if status != 200 or not id_token:
@@ -800,6 +977,40 @@ def _needs_2fa(payload: Any) -> bool:
     return bool(payload.get("web_view_url"))
 
 
+def _extract_set_cookies(response: Any) -> dict[str, str]:
+    """Return ``{name: value}`` for the cookies a response set.
+
+    Prefers aiohttp's parsed ``response.cookies`` (a ``SimpleCookie``); falls back to
+    parsing ``Set-Cookie`` header(s). Used to carry the password response's session
+    cookies to a browser so the ``ams/v1/token`` MFA webview resumes this login.
+    """
+    out: dict[str, str] = {}
+    jar = getattr(response, "cookies", None)
+    if jar is not None:
+        try:
+            for name, morsel in jar.items():
+                out[name] = getattr(morsel, "value", morsel)
+        except AttributeError:
+            pass
+    if not out:
+        headers = getattr(response, "headers", None) or {}
+        raw: list[str] = []
+        getall = getattr(headers, "getall", None)
+        if callable(getall):
+            try:
+                raw = list(getall("Set-Cookie"))
+            except (KeyError, TypeError):
+                raw = []
+        elif isinstance(headers, dict) and headers.get("Set-Cookie"):
+            raw = [headers["Set-Cookie"]]
+        for line in raw:
+            first = line.split(";", 1)[0]
+            if "=" in first:
+                k, v = first.split("=", 1)
+                out[k.strip()] = v.strip()
+    return out
+
+
 @dataclass
 class RasLoginResult:
     """Outcome of the first (password) ras/v3/token call.
@@ -816,6 +1027,18 @@ class RasLoginResult:
     needs_mfa: bool
     expires_at: float | None
     raw: dict[str, Any]
+    # Populated by the ras/v3/token password grant (:func:`async_ras_token_login`),
+    # the login that actually *binds* the DAT to the account (see §9 "swk gate ==
+    # login wall"). ``session_jwt`` feeds the swk upgrade; ``session_number`` is the
+    # ``session-id`` header for SyncUP data calls. ``async_ras_login`` (ras/v3/code)
+    # leaves both None.
+    session_jwt: str | None = None
+    session_number: str | None = None
+    # ``Set-Cookie`` name->value pairs from the password response. The ``ams/v1/token``
+    # MFA webview resumes *this* login's session only if these cookies are present, so
+    # a browser hand-off must inject them before opening ``web_view_url`` (see §5/§9 —
+    # the hand-off gap is session-cookie continuity, not crypto). Empty dict if none.
+    cookies: dict[str, str] | None = None
 
 
 async def async_ras_login(
@@ -897,6 +1120,659 @@ async def async_ras_login(
         expires_at=decode_jwt_exp(id_token),
         raw=payload if isinstance(payload, dict) else {},
     )
+
+
+async def async_ras_token_login(
+    session: Any,
+    dat_base_url: str,
+    *,
+    username: str,
+    password: str,
+    dat: str,
+    device_id_b64: str,
+    rsa_private_key: Any,
+    device_meta: dict[str, Any] | None = None,
+    scope: str = DEFAULT_SCOPE,
+    client_id: str = "TWorld",
+    timeout: float = 15.0,
+) -> RasLoginResult:
+    """Password first-factor via **``ras/v3/token``** — the login that authorizes the DAT.
+
+    This is the call the real app uses (NOT ``ras/v3/code``): it presents our own
+    ``dat`` as ``authorization``/``x-auth-originator`` and signs the **long** DatPop
+    (``RAS_POP_EHTS``, the same app-shell header set + PoP the live-verified mint uses),
+    with the flat snake_case ``device`` object whose ``device_id`` equals the DAT's
+    ``usn``. On success it returns the MFA challenge (``needs_mfa`` + ``web_view_url`` +
+    the pending ``sso_session_id``); completing that webview binds *this* DAT to the
+    account, which is exactly what ``nas/v1/app/auth`` (swk) requires — see
+    KNOWLEDGE_BASE §9 ("the swk gate is the login wall"). Raises :class:`RasLoginError`
+    when the server rejects the credentials.
+
+    Unlike :func:`async_ras_login` (``ras/v3/code``, 4-header PoP, no ``device``), this
+    keeps the ``device`` object and ``platform: "android"`` and rides the full PoP, so
+    the request matches the captured app password-grant byte-for-byte.
+    """
+    import aiohttp
+
+    trans_id = str(uuid.uuid4())
+    device = _ras_device(device_id_b64, device_meta)
+
+    body_obj = build_password_login_body(
+        username, password, client_id=client_id, scope=scope,
+        device=device, trans_id=trans_id,
+    )
+    body_str = json.dumps(body_obj, separators=(",", ":"))
+
+    headers = _ras_headers(device_id_b64, dat, trans_id=trans_id)
+    headers["x-authorization"] = build_dat_pop(rsa_private_key, headers, body_str)
+
+    url = dat_base_url.rstrip("/") + "/" + RAS_TOKEN_PATH
+    try:
+        async with session.post(
+            url,
+            data=body_str,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as response:
+            status = response.status
+            resp_headers = getattr(response, "headers", None) or {}
+            session_number = resp_headers.get("session_number") or resp_headers.get(
+                "session-number"
+            )
+            cookies = _extract_set_cookies(response)
+            payload = await response.json(content_type=None)
+    except TimeoutError as err:
+        raise RuntimeError("Timed out during ras/v3/token password login") from err
+
+    id_token = extract_id_token(payload)
+    needs_mfa = id_token is None and _needs_2fa(payload)
+    sso = extract_sso_session(payload)
+    user_id = payload.get("user_id") if isinstance(payload, dict) else None
+
+    if status != 200 or (id_token is None and not needs_mfa):
+        raise RasLoginError(
+            f"T-Mobile ID login rejected (HTTP {status}): {_response_detail(payload)}"
+        )
+
+    return RasLoginResult(
+        id_token=id_token,
+        sso_session_id=sso,
+        user_id=user_id,
+        web_view_url=payload.get("web_view_url") if isinstance(payload, dict) else None,
+        needs_mfa=needs_mfa,
+        expires_at=decode_jwt_exp(id_token),
+        raw=payload if isinstance(payload, dict) else {},
+        session_jwt=extract_session_jwt(payload),
+        session_number=session_number,
+        cookies=cookies,
+    )
+
+
+EUI_INIT_SESSION_PATH = "eui/v1/initSession"
+EUI_SEND_OTP_PATH = "eui/v1/sendOtp"
+EUI_VERIFY_OTP_PATH = "eui/v1/verifyOtp"
+AMS_SDK_FORM_SUBMIT_PATH = "ams/v1/sdk-form-submit"
+
+
+def new_eui_trans_id() -> str:
+    """A eui ``transId``: ``<epoch_ms>_<rand>`` (matches the captured format)."""
+    return f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+
+
+def _eui_oauth_params(scope: str) -> dict[str, Any]:
+    return {
+        "redirectUri": "https://localhost",
+        "scope": scope,
+        "clientId": "TWorld",
+        "accessType": "offline",
+        "responseType": "code",
+        "approvalPrompt": "auto",
+        "state": "false",
+        "reAuth": "auto",
+        "responseSelection": "id_token.direct",
+        "prompt": "select_account",
+        "display": "sdk",
+    }
+
+
+def _eui_headers(guest_token: str, *, das_tracking_id: str) -> dict[str, str]:
+    """App-shell headers for the eui calls (the first four are PoP-signed)."""
+    return {
+        "accept-language": "en",
+        "language-pref": "en",
+        "application-id": "BRASS",
+        "x-das-tracking-id": das_tracking_id,
+        "content-type": "application/json",
+        "accept": "application/json, text/plain, */*",
+        "authorization": "Bearer " + guest_token,
+        "origin": "https://account.t-mobile.com",
+        "referer": "https://account.t-mobile.com/",
+        "x-requested-with": "com.tmobile.tuesdays",
+    }
+
+
+def build_eui_init_body(
+    msisdn: str,
+    client_pub_pem: str,
+    *,
+    trans_id: str,
+    das_tracking_id: str,
+    device_state_management_id: str,
+    scope: str = DEFAULT_SCOPE,
+    fp_client: str | None = None,
+) -> dict[str, Any]:
+    """``eui/v1/initSession`` body (``loginHint`` is the PLAINTEXT msisdn here)."""
+    body = {"requirePin": True, "flow": "actions", "loginHint": msisdn}
+    body.update(_eui_oauth_params(scope))
+    body.update(
+        {
+            "deviceStateManagementId": device_state_management_id,
+            "dasTrackingId": das_tracking_id,
+            "fpClient": fp_client or uuid.uuid4().hex,
+            "flowIndicator": "login",
+            "clientPubKey": client_pub_pem,
+            "loginId": None,
+            "transId": trans_id,
+        }
+    )
+    return body
+
+
+def build_eui_send_otp_body(
+    enc_login_hint: str,
+    login_id: str,
+    client_pub_pem: str,
+    user_id: str,
+    *,
+    trans_id: str,
+    das_tracking_id: str,
+    device_state_management_id: str,
+    scope: str = DEFAULT_SCOPE,
+) -> dict[str, Any]:
+    """``eui/v1/sendOtp`` body (``loginHint`` RSA-encrypted; ``loginId`` = the handle)."""
+    body = {"flow": "login"}
+    body.update(_eui_oauth_params(scope))
+    body.update(
+        {
+            "deviceStateManagementId": device_state_management_id,
+            "dasTrackingId": das_tracking_id,
+            "flowIndicator": "login",
+            "resend": "no",
+            "notificationType": "sms",
+            "loginHint": enc_login_hint,
+            "loginId": login_id,
+            "userId": user_id,
+            "clientPubKey": client_pub_pem,
+            "transId": trans_id,
+        }
+    )
+    return body
+
+
+def build_eui_verify_body(
+    enc_pin: str,
+    enc_login_hint: str,
+    login_id: str,
+    client_pub_pem: str,
+    user_id: str,
+    *,
+    trans_id: str,
+    das_tracking_id: str,
+    device_state_management_id: str,
+    scope: str = DEFAULT_SCOPE,
+) -> dict[str, Any]:
+    """``eui/v1/verifyOtp`` body (``verificationPin`` + ``loginHint`` RSA-encrypted)."""
+    body = {
+        "userId": user_id,
+        "context": "authorize",
+        "answerType": "temp_pin",
+        "authenticatorType": "sms_pin",
+        "flowIndicator": "login",
+        "verificationPin": enc_pin,
+        "uniqueKeyFor2FA": True,
+        "setTrustedDevice": False,
+        "flow": "login",
+        "loginHint": enc_login_hint,
+    }
+    body.update(_eui_oauth_params(scope))
+    body.update(
+        {
+            "deviceStateManagementId": device_state_management_id,
+            "dasTrackingId": das_tracking_id,
+            "loginId": login_id,
+            "clientPubKey": client_pub_pem,
+            "transId": trans_id,
+        }
+    )
+    return body
+
+
+def extract_eui_login_id(init_payload: Any) -> str | None:
+    """Pull the opaque ``loginId`` handle (``actions[].smsTempPinDetails[].phNumber``)."""
+    if isinstance(init_payload, dict):
+        for action in init_payload.get("actions") or []:
+            if isinstance(action, dict):
+                for d in action.get("smsTempPinDetails") or []:
+                    if isinstance(d, dict) and d.get("phNumber"):
+                        return d["phNumber"]
+    return None
+
+
+@dataclass
+class EuiOtpContext:
+    """Carries the eui session across the OTP round-trip (init+send -> verify+submit)."""
+
+    server_pub_pem: str
+    login_id: str
+    user_id: str
+    trans_id: str
+    das_tracking_id: str
+    device_state_management_id: str
+    iam_session_id: str | None = None
+    session_number: str | None = None
+    scope: str = DEFAULT_SCOPE
+
+
+async def _eui_post(
+    session: Any,
+    url: str,
+    body_obj: dict[str, Any],
+    *,
+    guest_token: str,
+    pop_private_key: Any,
+    das_tracking_id: str,
+    timeout: float,
+) -> tuple[int, Any]:
+    import aiohttp
+
+    body_str = json.dumps(body_obj, separators=(",", ":"))
+    headers = _eui_headers(guest_token, das_tracking_id=das_tracking_id)
+    headers["x-authorization"] = build_eui_pop(pop_private_key, headers, body_str)
+    async with session.post(
+        url, data=body_str, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
+    ) as response:
+        return response.status, await response.json(content_type=None)
+
+
+EUI_AUTHENTICATE_PATH = "eui/v1/authenticate"
+# Action strings the eui web login returns (from the signin bundle).
+EUI_ACTION_CHOOSE_AUTH = "chooseAuth"
+EUI_ACTION_CHOOSE_2FA = "chooseAuthentication"
+EUI_ACTION_MSISDN_OTP_VERIFY = "msisdn_otp_verify"
+
+
+def _encode_uri_component(s: str) -> str:
+    """Mimic JS encodeURIComponent (the signin app URL-encodes the password first)."""
+    import urllib.parse
+
+    return urllib.parse.quote(s, safe="-_.!~*'()")
+
+
+async def async_eui_init_session_raw(
+    session: Any,
+    base_url: str,
+    *,
+    guest_token: str,
+    pop_private_key: Any,
+    client_pub_pem: str,
+    msisdn: str,
+    scope: str = DEFAULT_SCOPE,
+    trans_id: str | None = None,
+    das_tracking_id: str | None = None,
+    device_state_management_id: str | None = None,
+    timeout: float = 15.0,
+) -> tuple[dict[str, Any], str]:
+    """eui ``initSession`` returning ``(payload, das_tracking_id)`` raw.
+
+    The **web** login (option E, KNOWLEDGE_BASE §"shared-key") returns
+    ``action:"chooseAuth", authMethods:["login"]`` + ``serverPubKey`` — proceed with
+    :func:`async_eui_authenticate`. (The native/trusted path instead returns
+    ``actions[].smsTempPinDetails``; :func:`async_eui_request_otp` handles that one.)
+    """
+    das = das_tracking_id or f"das-{uuid.uuid4()}"
+    body = build_eui_init_body(
+        msisdn, client_pub_pem,
+        trans_id=trans_id or new_eui_trans_id(),
+        das_tracking_id=das,
+        device_state_management_id=device_state_management_id or str(uuid.uuid4()),
+        scope=scope,
+    )
+    status, payload = await _eui_post(
+        session, base_url.rstrip("/") + "/" + EUI_INIT_SESSION_PATH, body,
+        guest_token=guest_token, pop_private_key=pop_private_key,
+        das_tracking_id=das, timeout=timeout,
+    )
+    if status != 200 or not isinstance(payload, dict):
+        raise RuntimeError(f"eui initSession failed (HTTP {status}): {_response_detail(payload)}")
+    return payload, das
+
+
+def build_eui_authenticate_body(
+    username: str,
+    enc_password: str,
+    *,
+    scope: str = DEFAULT_SCOPE,
+    trans_id: str | None = None,
+) -> dict[str, Any]:
+    """``eui/v1/authenticate`` body (the web-login password step).
+
+    ``buildAuthRequest`` in the signin bundle = the (camelCase) OAuth ``authParams`` +
+    ``loginId`` (the username), ``password`` (RSA-encrypted ``encodeURIComponent(pw)``),
+    and ``flowIndicator:"LOGIN"``.
+    """
+    body = _eui_oauth_params(scope)
+    body.update({"loginId": username, "password": enc_password, "flowIndicator": "LOGIN"})
+    if trans_id:
+        body["transId"] = trans_id
+    return body
+
+
+async def async_eui_authenticate(
+    session: Any,
+    base_url: str,
+    *,
+    guest_token: str,
+    pop_private_key: Any,
+    server_pub_pem: str,
+    username: str,
+    password: str,
+    scope: str = DEFAULT_SCOPE,
+    trans_id: str | None = None,
+    das_tracking_id: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Submit the password to the eui web login; returns the next-step payload (its
+    ``action`` is ``msisdn_otp_verify`` when the SMS was auto-sent, or
+    ``chooseAuthentication`` when the 2FA method must be picked)."""
+    das = das_tracking_id or f"das-{uuid.uuid4()}"
+    body = build_eui_authenticate_body(
+        username, rsa_pkcs1v15_encrypt(_encode_uri_component(password), server_pub_pem),
+        scope=scope, trans_id=trans_id,
+    )
+    status, payload = await _eui_post(
+        session, base_url.rstrip("/") + "/" + EUI_AUTHENTICATE_PATH, body,
+        guest_token=guest_token, pop_private_key=pop_private_key,
+        das_tracking_id=das, timeout=timeout,
+    )
+    if status != 200 or not isinstance(payload, dict):
+        raise RuntimeError(f"eui authenticate failed (HTTP {status}): {_response_detail(payload)}")
+    return payload
+
+
+def build_eui_web_verify_body(
+    username: str,
+    enc_pin: str,
+    *,
+    authenticator_type: str = "sms_pin",
+    scope: str = DEFAULT_SCOPE,
+) -> dict[str, Any]:
+    """Web-login ``eui/v1/verifyOtp`` body (keys off ``userId`` = the username; no
+    encrypted phone handle). ``authenticator_type`` is ``sms_pin`` for SMS (from the
+    capture); the bundle's email default is ``email_otp_verify``."""
+    body = {
+        "context": "authorize",
+        "answerType": "temp_pin",
+        "authenticatorType": authenticator_type,
+        "verificationPin": enc_pin,
+        "uniqueKeyFor2FA": True,
+        "userId": username,
+        "flowIndicator": "prospect",
+    }
+    body.update(_eui_oauth_params(scope))
+    return body
+
+
+async def async_eui_web_verify_otp(
+    session: Any,
+    base_url: str,
+    *,
+    guest_token: str,
+    pop_private_key: Any,
+    server_pub_pem: str,
+    username: str,
+    otp: str,
+    authenticator_type: str = "sms_pin",
+    scope: str = DEFAULT_SCOPE,
+    das_tracking_id: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Verify the SMS code in the eui **web** login; returns the verify payload
+    (``accessToken`` …) to drive :func:`async_eui_sdk_form_submit`."""
+    das = das_tracking_id or f"das-{uuid.uuid4()}"
+    body = build_eui_web_verify_body(
+        username, rsa_pkcs1v15_encrypt(otp, server_pub_pem),
+        authenticator_type=authenticator_type, scope=scope,
+    )
+    status, payload = await _eui_post(
+        session, base_url.rstrip("/") + "/" + EUI_VERIFY_OTP_PATH, body,
+        guest_token=guest_token, pop_private_key=pop_private_key,
+        das_tracking_id=das, timeout=timeout,
+    )
+    if status != 200 or not isinstance(payload, dict) or not payload.get("accessToken"):
+        raise RuntimeError(f"eui web verifyOtp failed (HTTP {status}): {_response_detail(payload)}")
+    return payload
+
+
+async def async_eui_request_otp(
+    session: Any,
+    base_url: str,
+    *,
+    guest_token: str,
+    pop_private_key: Any,
+    client_pub_pem: str,
+    msisdn: str,
+    user_id: str,
+    server_pub_key_for_encrypt: str | None = None,
+    scope: str = DEFAULT_SCOPE,
+    trans_id: str | None = None,
+    das_tracking_id: str | None = None,
+    device_state_management_id: str | None = None,
+    timeout: float = 15.0,
+) -> EuiOtpContext:
+    """Run ``eui/v1/initSession`` then ``eui/v1/sendOtp`` (triggers the SMS).
+
+    Returns the :class:`EuiOtpContext` needed to finish with :func:`async_eui_submit_otp`.
+    The ``loginHint`` is plaintext on initSession and RSA-encrypted (with the session
+    ``serverPubKey``) on sendOtp; ``loginId`` is the opaque handle initSession returns.
+    """
+    trans_id = trans_id or new_eui_trans_id()
+    das_tracking_id = das_tracking_id or f"das-{uuid.uuid4()}"
+    device_state_management_id = device_state_management_id or str(uuid.uuid4())
+
+    init_body = build_eui_init_body(
+        msisdn,
+        client_pub_pem,
+        trans_id=trans_id,
+        das_tracking_id=das_tracking_id,
+        device_state_management_id=device_state_management_id,
+        scope=scope,
+    )
+    status, init = await _eui_post(
+        session,
+        base_url.rstrip("/") + "/" + EUI_INIT_SESSION_PATH,
+        init_body,
+        guest_token=guest_token,
+        pop_private_key=pop_private_key,
+        das_tracking_id=das_tracking_id,
+        timeout=timeout,
+    )
+    if status != 200 or not isinstance(init, dict):
+        raise RuntimeError(f"eui initSession failed (HTTP {status}): {_response_detail(init)}")
+    server_pub = init.get("serverPubKey") or server_pub_key_for_encrypt
+    login_id = extract_eui_login_id(init)
+    if not server_pub or not login_id:
+        raise RuntimeError("eui initSession missing serverPubKey/loginId")
+
+    ctx = EuiOtpContext(
+        server_pub_pem=server_pub,
+        login_id=login_id,
+        user_id=init.get("userId") or user_id,
+        trans_id=trans_id,
+        das_tracking_id=das_tracking_id,
+        device_state_management_id=device_state_management_id,
+        iam_session_id=init.get("iamSessionId"),
+        session_number=init.get("sessionNumber"),
+        scope=scope,
+    )
+
+    send_body = build_eui_send_otp_body(
+        rsa_pkcs1v15_encrypt(msisdn, ctx.server_pub_pem),
+        ctx.login_id,
+        client_pub_pem,
+        ctx.user_id,
+        trans_id=trans_id,
+        das_tracking_id=das_tracking_id,
+        device_state_management_id=device_state_management_id,
+        scope=scope,
+    )
+    status, _ = await _eui_post(
+        session,
+        base_url.rstrip("/") + "/" + EUI_SEND_OTP_PATH,
+        send_body,
+        guest_token=guest_token,
+        pop_private_key=pop_private_key,
+        das_tracking_id=das_tracking_id,
+        timeout=timeout,
+    )
+    if status != 200:
+        raise RuntimeError(f"eui sendOtp failed (HTTP {status})")
+    return ctx
+
+
+async def async_eui_verify_otp(
+    session: Any,
+    base_url: str,
+    *,
+    ctx: EuiOtpContext,
+    otp: str,
+    msisdn: str,
+    guest_token: str,
+    pop_private_key: Any,
+    client_pub_pem: str,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Run ``eui/v1/verifyOtp`` with the owner's SMS code; returns the verify response
+    (``accessToken``/``scope``/``expiryDate``/``tmobileid``/``userId``) used to drive
+    ``ams/v1/sdk-form-submit`` (see KNOWLEDGE_BASE — that final hop's PoP body is the one
+    remaining unknown; derive it there)."""
+    verify_body = build_eui_verify_body(
+        rsa_pkcs1v15_encrypt(otp, ctx.server_pub_pem),
+        rsa_pkcs1v15_encrypt(msisdn, ctx.server_pub_pem),
+        ctx.login_id,
+        client_pub_pem,
+        ctx.user_id,
+        trans_id=ctx.trans_id,
+        das_tracking_id=ctx.das_tracking_id,
+        device_state_management_id=ctx.device_state_management_id,
+        scope=ctx.scope,
+    )
+    status, payload = await _eui_post(
+        session,
+        base_url.rstrip("/") + "/" + EUI_VERIFY_OTP_PATH,
+        verify_body,
+        guest_token=guest_token,
+        pop_private_key=pop_private_key,
+        das_tracking_id=ctx.das_tracking_id,
+        timeout=timeout,
+    )
+    if status != 200 or not isinstance(payload, dict) or not payload.get("accessToken"):
+        raise RuntimeError(f"eui verifyOtp failed (HTTP {status}): {_response_detail(payload)}")
+    return payload
+
+
+def build_sdk_form_submit_pop_body(verify_resp: dict[str, Any], *, trans_id: str) -> dict[str, str]:
+    """The ``t.body`` object the sdk-form-submit PoP signs (order matters — it is
+    ``JSON.stringify``-d). Excludes ``authorization``/``x-authorization``/``accept-language``
+    (added to the form afterwards, not PoP-signed). Verified against the capture."""
+    return {
+        "accessToken": verify_resp.get("accessToken", ""),
+        "scope": verify_resp.get("scope", ""),
+        "expiryDate": verify_resp.get("expiryDate", ""),
+        "tmobileId": verify_resp.get("tmobileid", ""),
+        "userId": verify_resp.get("userId", ""),
+        "redirectUri": "https://localhost",
+        "state": "false",
+        "transId": trans_id,
+    }
+
+
+def parse_sso_redirect(location: str) -> dict[str, Any]:
+    """Parse the ``https://localhost?access_token=<JSON>&state=...`` sdk-form-submit
+    redirect into the verified session fields (``sso_session_id``, ``access_token``,
+    ``user_id`` …). The ``access_token`` query value is itself a JSON blob."""
+    import urllib.parse
+
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+    out: dict[str, Any] = {}
+    at = (q.get("access_token") or [None])[0]
+    if at:
+        try:
+            blob = json.loads(at)
+            if isinstance(blob, dict):
+                out.update(blob)
+        except (ValueError, TypeError):
+            out["access_token"] = at
+    for k in ("sso_session_id", "user_id", "state", "code"):
+        if k in q and k not in out:
+            out[k] = q[k][0]
+    return out
+
+
+async def async_eui_sdk_form_submit(
+    session: Any,
+    base_url: str,
+    *,
+    verify_resp: dict[str, Any],
+    trans_id: str,
+    pop_private_key: Any,
+    guest_token: str,
+    accept_language: str = "en",
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Final MFA hop: POST ``ams/v1/sdk-form-submit`` and parse its 302 to
+    ``https://localhost?...`` into the verified session (``sso_session_id`` bound to our
+    DAT). The PoP signs ``accept-language`` + ``JSON.stringify(body object)``; the form
+    adds ``authorization`` (guest bearer), ``x-authorization`` and ``accept-language``.
+    """
+    import aiohttp
+
+    pop_body = build_sdk_form_submit_pop_body(verify_resp, trans_id=trans_id)
+    pop_body_str = json.dumps(pop_body, separators=(",", ":"))
+    pop = build_eui_pop(
+        pop_private_key,
+        {"accept-language": accept_language},
+        pop_body_str,
+        ehts_fields=SDK_FORM_SUBMIT_POP_EHTS,
+    )
+    form = dict(pop_body)
+    form["authorization"] = "Bearer " + guest_token
+    form["x-authorization"] = pop
+    form["accept-language"] = accept_language
+
+    url = base_url.rstrip("/") + "/" + AMS_SDK_FORM_SUBMIT_PATH
+    async with session.post(
+        url,
+        data=form,
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "accept-language": accept_language,
+            "x-requested-with": "com.tmobile.tuesdays",
+            "origin": "https://account.t-mobile.com",
+        },
+        allow_redirects=False,
+        timeout=aiohttp.ClientTimeout(total=timeout),
+    ) as response:
+        status = response.status
+        resp_headers = getattr(response, "headers", None) or {}
+        location = resp_headers.get("location") or resp_headers.get("Location") or ""
+
+    verified = parse_sso_redirect(location)
+    if not verified.get("sso_session_id"):
+        raise RuntimeError(
+            f"sdk-form-submit did not yield an sso_session_id (HTTP {status}); "
+            f"redirect parsed keys: {sorted(verified)}"
+        )
+    return verified
 
 
 async def refresh_via_sso(
