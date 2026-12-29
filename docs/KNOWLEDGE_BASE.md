@@ -314,6 +314,18 @@ are now **implemented and the PoP/ehts are byte-verified** against the capture:
 > isn't required — a headless-minted id_token is `cnf`-bound to HA's key, but the *mint*
 > works, so the open question is only whether a headless base id_token's PoP (HA's key,
 > matching its own `cnf`) is accepted; worth the dedicated test noted above.
+>
+> **LEAD TESTED 2026-12-29 — phone-free data is still BLOCKED (DAT-entitlement gate).**
+> Ran the full headless path against the live gateway with a fresh captured `sso`
+> (donor re-login, blocked so the `sso` stayed unconsumed): self-provisioned HA DAT →
+> minted a base id_token (correct `amr=[password, sms_temp_pin]`, HA-key `cnf`) → polled
+> `profile/v2/fetch/profile`. Result: **401** (not the relayed-token `400 "PoP invalid"`).
+> The 400→401 shift is decisive: HA's own-key PoP now **validates** (bind-check passes),
+> but the **token is rejected at the authorization layer** — i.e. the data gateway
+> enforces that the token's DAT completed the account's native login. Our self-provisioned
+> DAT mints fine (lenient) but is **not entitled** for data. ⇒ `swk` optional did **not**
+> open phone-free data; the real wall is the DAT-must-have-logged-in binding (§9 Q#4,
+> prior sessions). The app-host relay remains the viable path (the app's DAT is entitled).
 
 **The SyncUP gateway rejects (401) the raw `ras/v3/token` id_token.** The data calls use a
 **device-key-attested** id_token whose `amr` includes **`swk`**, minted by a further call
