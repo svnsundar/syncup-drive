@@ -8,7 +8,7 @@
 > shapes) and [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md) (the
 > DAT + PoP crypto spec).
 >
-> **Last updated:** 2026-12-28.
+> **Last updated:** 2026-12-29.
 >
 > **Secrets hygiene (hard rule).** This file is committed and pushed to GitHub. It
 > contains **no** secrets — no tokens, DATs, `sso_session_id`/`user_id`, device UIDs,
@@ -64,6 +64,33 @@ and the integration's `map_dashboard` produced the actual vehicle (data strategy
 same run the DRIVE dashboard was seen returning **200 with a non-`swk` id_token**, so the
 `swk` requirement in §8b is conditional, not hard (see the §8b live-finding note). See
 [`APPHOST_RELAY.md`](APPHOST_RELAY.md) and §9 question #2(C).
+
+**CORRECTION (2026-12-29): entitlement is NOT device-bound — it is the login 2FA, which is
+device-agnostic. The fully-headless path is reopened.** The maintainer confirms T-Life
+installs and works **fully on any Android device** after a plain login (no per-device/SIM/
+hardware limit). This is consistent with our evidence (DAT key is *software*, not keystore;
+the SIM/EAP-AKA DAT path is unused for data — confirmed in the newly obtained **unpacked
+T-Life 10.1.2** tree, see §10). So the earlier "phone-free is blocked / only same-device DAT
+for data" framing was **too pessimistic**: the data DAT is the L&E self-provisioned one, and
+what *entitles* it is simply **completing the login's 2nd factor**, which binds the session/
+`sso` to whichever DAT did the `ras/v3/token` password grant. Re-reading the 12.6.1
+`cap/flows.mitm` login: `ras/v3/token` (password) → `ivs/v1/meta` → a **NokNok webview**
+`account.t-mobile.com/sap/v2/actions` (loads `nnlappsdk-9.2.0`) → `eui/v1/initSession/sendOtp/
+verifyOtp` (SMS OTP) → `ams/v1/sdk-form-submit` 302 `localhost?access_token={sso}`. That 2FA
+is just SMS run by a web page — device-agnostic — so a headless HA login is a **solvable
+2FA-binding problem, not a wall** (past stalls were protocol details: headless `eui` reached
+`verifyOtp 200` but bound to the wrong session; a cold browser → `defaultError`).
+
+**NEW LEAD to pursue first — the native `bas/v3` auth path (no webview).** The 10.1.2
+`environment.json` exposes a native REST auth family the webview flow bypasses, all on
+`brass.account.t-mobile.com`: `bas/v3/reg/init` → `bas/v3/reg/finish/code` (register **this
+device's** authenticator, finish with an **SMS code**), `bas/v3/reg/finish`, `bas/v3/auth/
+{init,finish,finish/code,finish/verify}`, `bas/v3/reg/{list,delete}` (NokNok/`bassdk`). If a
+new device registers via `bas/v3/reg` as clean REST (DAT+PoP-authed, like the other brass
+calls), HA could register its own self-provisioned DAT headlessly and get an entitled session
+— no webview, no Akamai. It was **not** used in the captured login (which took the webview/
+`eui` path), so the open work is reversing `bassdk` (12 files) + `ras` (99 files) in the
+10.1.2 tree to see whether/when `bas/v3` is used and whether it is reproducible. See §10.
 
 ---
 
@@ -450,6 +477,8 @@ contain secrets — treat like passwords.
 | Patched/re-signed T-Life 12.6.1 split APKs + keystore | `/media/sundar/…/tlife-work/fast/` (`final/`, `objwork/`; `key.jks`, storepass `android`, cert sha256 `7a72b745…`) | NSC swapped to trust a user CA; used for the decrypting capture. |
 | T-Life APK splits (native libs: `libobleffycjl.so`, `libfrida-detector.so`, `libTMXProfiling*`) | `/media/sundar/…/tlife-work/fast/{com.tmobile.tuesdays.apk,config.arm64_v8a.apk,config.xxhdpi.apk}` | arm64 split holds the native libs. |
 | XAPK | repo root `T-Life_12.6.1_APKPure.xapk` (gitignored) | APKPure mirror. |
+| **Unpacked T-Life 10.1.2** (newer unpacked asdk) | `/media/sundar/…/tlife-work/tlife-10.1.2-from-device/` | **T-Life itself** (`com.tmobile.tuesdays` v10.1.2, pre-packer) pulled off a device + decompiled: `jadx/sources/` (Java), `apktool/` (smali + `assets/environment.json` with `Config.PROD.*` incl. the `bas/v3/*` auth endpoints), `apk/` (original), `README.md`, `DAT_ENTITLEMENT_FINDINGS.md`. **Not packed** — readable `bassdk`/`ras`/`datsdk`/`popsigning`. Preferred asdk reference (the standalone-drive tree above is older; 12.6.1 is packed). |
+| **Decompiled 12.6.1 shell** + jadx tool + extracted packer | `/media/sundar/…/tlife-work/tlife-12.6.1-src/` (jadx Java of the clear dex), `…/tlife-work/tools/jadx-dist/` (jadx 1.5.7), `…/tlife-work/obleffycjl/` (extracted `obleffycjl.szip` + `libobleffycjl.so`) | 12.6.1 app shell decompiled (asdk packed/absent). Packer is XXTEA + self-encrypting `libobleffycjl.so` (static unpack = 2-layer RE). |
 
 **Devices & box:** Pixel 7 "panther" (Android, **unrooted**, stock T-Life 12.6.1, **not
 debuggable** — no `run-as`/adb backup, so adb can't read T-Life storage; the patched
