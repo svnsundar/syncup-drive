@@ -890,3 +890,66 @@ async def test_async_eui_sdk_form_submit_parses_redirect(fake_session_cls, fake_
     # the PoP signs accept-language + JSON.stringify(pop_body); ehts is the short set.
     claims = jwt.decode(form["x-authorization"], options={"verify_signature": False})
     assert claims["ehts"] == ";".join(SDK_FORM_SUBMIT_POP_EHTS)
+
+
+async def test_async_eui_authenticate_and_web_verify(fake_session_cls, fake_response_cls):
+    """eui web login (option E): authenticate(password) + web verifyOtp(code)."""
+    import json as _json
+
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    from custom_components.syncup_drive.tlife_auth import (
+        async_eui_authenticate,
+        async_eui_web_verify_otp,
+        build_eui_authenticate_body,
+    )
+
+    pop_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_pub = server_key.public_key().public_bytes(
+        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+    ).decode("ascii")
+
+    # authenticate: password step -> next action (SMS auto-sent here).
+    session = fake_session_cls(
+        [
+            fake_response_cls(
+                status=200,
+                json_data={"action": "msisdn_otp_verify", "otpSent": True, "authMethods": ["msisdn_otp"]},
+            ),
+            fake_response_cls(
+                status=200,
+                json_data={"accessToken": "WEB-VERIFIED", "scope": "openid", "userId": "uid:U-9"},
+            ),
+        ]
+    )
+    auth = await async_eui_authenticate(
+        session, "https://account.invalid", guest_token="G", pop_private_key=pop_key,
+        server_pub_pem=server_pub, username="5555550100", password="pw&x",
+    )
+    assert auth["action"] == "msisdn_otp_verify"
+    _m, url, kw = session.calls[0]
+    assert url.endswith("/eui/v1/authenticate")
+    body = _json.loads(kw["data"])
+    assert body["loginId"] == "5555550100" and body["flowIndicator"] == "LOGIN"
+    assert body["clientId"] == "TWorld"  # camelCase oauth authParams
+    # password is RSA-encrypted (not plaintext), of encodeURIComponent("pw&x").
+    assert body["password"] != "pw&x"
+    import base64 as _b64
+    dec = server_key.decrypt(_b64.b64decode(body["password"]), padding.PKCS1v15()).decode()
+    assert dec == "pw%26x"  # '&' -> %26
+
+    verify = await async_eui_web_verify_otp(
+        session, "https://account.invalid", guest_token="G", pop_private_key=pop_key,
+        server_pub_pem=server_pub, username="5555550100", otp="123456",
+    )
+    assert verify["accessToken"] == "WEB-VERIFIED"
+    vbody = _json.loads(session.calls[1][2]["data"])
+    assert vbody["userId"] == "5555550100" and vbody["authenticatorType"] == "sms_pin"
+    assert vbody["verificationPin"] != "123456"  # encrypted
+
+    # body builder keeps the oauth params + the login fields.
+    b = build_eui_authenticate_body("u", "ENC", trans_id="t1")
+    assert b["loginId"] == "u" and b["password"] == "ENC" and b["transId"] == "t1"

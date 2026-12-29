@@ -1394,6 +1394,165 @@ async def _eui_post(
         return response.status, await response.json(content_type=None)
 
 
+EUI_AUTHENTICATE_PATH = "eui/v1/authenticate"
+# Action strings the eui web login returns (from the signin bundle).
+EUI_ACTION_CHOOSE_AUTH = "chooseAuth"
+EUI_ACTION_CHOOSE_2FA = "chooseAuthentication"
+EUI_ACTION_MSISDN_OTP_VERIFY = "msisdn_otp_verify"
+
+
+def _encode_uri_component(s: str) -> str:
+    """Mimic JS encodeURIComponent (the signin app URL-encodes the password first)."""
+    import urllib.parse
+
+    return urllib.parse.quote(s, safe="-_.!~*'()")
+
+
+async def async_eui_init_session_raw(
+    session: Any,
+    base_url: str,
+    *,
+    guest_token: str,
+    pop_private_key: Any,
+    client_pub_pem: str,
+    msisdn: str,
+    scope: str = DEFAULT_SCOPE,
+    trans_id: str | None = None,
+    das_tracking_id: str | None = None,
+    device_state_management_id: str | None = None,
+    timeout: float = 15.0,
+) -> tuple[dict[str, Any], str]:
+    """eui ``initSession`` returning ``(payload, das_tracking_id)`` raw.
+
+    The **web** login (option E, KNOWLEDGE_BASE §"shared-key") returns
+    ``action:"chooseAuth", authMethods:["login"]`` + ``serverPubKey`` — proceed with
+    :func:`async_eui_authenticate`. (The native/trusted path instead returns
+    ``actions[].smsTempPinDetails``; :func:`async_eui_request_otp` handles that one.)
+    """
+    das = das_tracking_id or f"das-{uuid.uuid4()}"
+    body = build_eui_init_body(
+        msisdn, client_pub_pem,
+        trans_id=trans_id or new_eui_trans_id(),
+        das_tracking_id=das,
+        device_state_management_id=device_state_management_id or str(uuid.uuid4()),
+        scope=scope,
+    )
+    status, payload = await _eui_post(
+        session, base_url.rstrip("/") + "/" + EUI_INIT_SESSION_PATH, body,
+        guest_token=guest_token, pop_private_key=pop_private_key,
+        das_tracking_id=das, timeout=timeout,
+    )
+    if status != 200 or not isinstance(payload, dict):
+        raise RuntimeError(f"eui initSession failed (HTTP {status}): {_response_detail(payload)}")
+    return payload, das
+
+
+def build_eui_authenticate_body(
+    username: str,
+    enc_password: str,
+    *,
+    scope: str = DEFAULT_SCOPE,
+    trans_id: str | None = None,
+) -> dict[str, Any]:
+    """``eui/v1/authenticate`` body (the web-login password step).
+
+    ``buildAuthRequest`` in the signin bundle = the (camelCase) OAuth ``authParams`` +
+    ``loginId`` (the username), ``password`` (RSA-encrypted ``encodeURIComponent(pw)``),
+    and ``flowIndicator:"LOGIN"``.
+    """
+    body = _eui_oauth_params(scope)
+    body.update({"loginId": username, "password": enc_password, "flowIndicator": "LOGIN"})
+    if trans_id:
+        body["transId"] = trans_id
+    return body
+
+
+async def async_eui_authenticate(
+    session: Any,
+    base_url: str,
+    *,
+    guest_token: str,
+    pop_private_key: Any,
+    server_pub_pem: str,
+    username: str,
+    password: str,
+    scope: str = DEFAULT_SCOPE,
+    trans_id: str | None = None,
+    das_tracking_id: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Submit the password to the eui web login; returns the next-step payload (its
+    ``action`` is ``msisdn_otp_verify`` when the SMS was auto-sent, or
+    ``chooseAuthentication`` when the 2FA method must be picked)."""
+    das = das_tracking_id or f"das-{uuid.uuid4()}"
+    body = build_eui_authenticate_body(
+        username, rsa_pkcs1v15_encrypt(_encode_uri_component(password), server_pub_pem),
+        scope=scope, trans_id=trans_id,
+    )
+    status, payload = await _eui_post(
+        session, base_url.rstrip("/") + "/" + EUI_AUTHENTICATE_PATH, body,
+        guest_token=guest_token, pop_private_key=pop_private_key,
+        das_tracking_id=das, timeout=timeout,
+    )
+    if status != 200 or not isinstance(payload, dict):
+        raise RuntimeError(f"eui authenticate failed (HTTP {status}): {_response_detail(payload)}")
+    return payload
+
+
+def build_eui_web_verify_body(
+    username: str,
+    enc_pin: str,
+    *,
+    authenticator_type: str = "sms_pin",
+    scope: str = DEFAULT_SCOPE,
+) -> dict[str, Any]:
+    """Web-login ``eui/v1/verifyOtp`` body (keys off ``userId`` = the username; no
+    encrypted phone handle). ``authenticator_type`` is ``sms_pin`` for SMS (from the
+    capture); the bundle's email default is ``email_otp_verify``."""
+    body = {
+        "context": "authorize",
+        "answerType": "temp_pin",
+        "authenticatorType": authenticator_type,
+        "verificationPin": enc_pin,
+        "uniqueKeyFor2FA": True,
+        "userId": username,
+        "flowIndicator": "prospect",
+    }
+    body.update(_eui_oauth_params(scope))
+    return body
+
+
+async def async_eui_web_verify_otp(
+    session: Any,
+    base_url: str,
+    *,
+    guest_token: str,
+    pop_private_key: Any,
+    server_pub_pem: str,
+    username: str,
+    otp: str,
+    authenticator_type: str = "sms_pin",
+    scope: str = DEFAULT_SCOPE,
+    das_tracking_id: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Verify the SMS code in the eui **web** login; returns the verify payload
+    (``accessToken`` …) to drive :func:`async_eui_sdk_form_submit`."""
+    das = das_tracking_id or f"das-{uuid.uuid4()}"
+    body = build_eui_web_verify_body(
+        username, rsa_pkcs1v15_encrypt(otp, server_pub_pem),
+        authenticator_type=authenticator_type, scope=scope,
+    )
+    status, payload = await _eui_post(
+        session, base_url.rstrip("/") + "/" + EUI_VERIFY_OTP_PATH, body,
+        guest_token=guest_token, pop_private_key=pop_private_key,
+        das_tracking_id=das, timeout=timeout,
+    )
+    if status != 200 or not isinstance(payload, dict) or not payload.get("accessToken"):
+        raise RuntimeError(f"eui web verifyOtp failed (HTTP {status}): {_response_detail(payload)}")
+    return payload
+
+
 async def async_eui_request_otp(
     session: Any,
     base_url: str,
