@@ -8,7 +8,7 @@
 > shapes) and [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md) (the
 > DAT + PoP crypto spec).
 >
-> **Last updated:** 2026-12-28.
+> **Last updated:** 2026-12-29.
 >
 > **Secrets hygiene (hard rule).** This file is committed and pushed to GitHub. It
 > contains **no** secrets — no tokens, DATs, `sso_session_id`/`user_id`, device UIDs,
@@ -609,6 +609,18 @@ it is headless-replayable; the owner supplies only the SMS code. Hosts: guest to
    the existing headless mint → `nas/v1/app/auth` (swk) → dashboard (reusing the DAT from the
    password step). This is `tlife_login_probe.py` phase B.
 
+**THE LINKAGE (how the eui flow stays bound to our DAT) — verified from the capture.** The eui
+flow is not a separate login: `eui/v1/initSession` sends **`deviceStateManagementId` = the password
+step's value** (read from the password `ras/v3/token` response's `web_view_url` query), and the
+server returns **`iamSessionId` = that same password-step `sso_session_id`** — i.e. initSession
+*resumes* the DAT-bound session the password step created, so MFA completes on it and the final
+`sdk-form-submit` sso is bound to our DAT. (Capture: password `web_view_url`
+`deviceStateManagementId=D, iamSessionId=S`; `eui/v1/initSession` req `deviceStateManagementId=D`
+→ resp `iamSessionId=S`.) So the headless driver must run the password step with our DAT, parse
+`deviceStateManagementId` + `trans_id` (→ `x-das-tracking-id = das-<trans_id>`) out of the returned
+`web_view_url`, and pass that `deviceStateManagementId` into `async_eui_request_otp`. `loginHint` on
+initSession is the account **msisdn** (10 digits).
+
 **Build status 2026-12-28 — BUILT + verified: guest mint, encryptor, PoP, and the 3 eui calls.**
 Implemented in `tlife_auth.py` with tests (115 pytest, ruff clean): `async_guest_token`/
 `GuestTokenResult`; `rsa_pkcs1v15_encrypt` (round-trip tested); `build_eui_pop`/`eui_pop_edts`
@@ -634,6 +646,165 @@ or test whether the original password-step sso is mintable once verifyOtp has co
 user. **Then remaining:** wire eui into `tlife_login_probe.py` (phase A2 = guest+initSession+sendOtp;
 owner reads SMS; phase B2 = verifyOtp+sdk-form-submit → sso → existing mint→swk→dashboard), and the
 live run (fresh phase-A sso + the owner's SMS code in one sitting; the sso is short-lived, ~5 h).
+**DONE 2026-12-28 — `sdk-form-submit` cracked (committed `9b84a01`) and the probe is WIRED
+end-to-end; `--self-test` green; ready for the live run.** `tlife_login_probe.py`: `--start`
+self-provisions the DAT → password `ras/v3/token` → parses `deviceStateManagementId`+`trans_id`
+from the `web_view_url` → `async_guest_token` → `async_eui_request_otp` (initSession resumes the
+DAT session via dsmId, sendOtp → SMS), persisting state (creds used once + deleted); `--finish
+--otp <code>` → `async_eui_verify_otp` → `async_eui_sdk_form_submit` → verified sso →
+`full_chain_from_material(provision=False)`. **Creds file now also needs `msisdn`** (10-digit
+account phone) for the eui `loginHint`. The live run validates whether the final sso is DAT-bound
+(the dsmId linkage should make it so) → swk `amrStatus` completed + dashboard. Phase A hits the
+password endpoint (proven not to 408) and sends an SMS — run in one sitting with the owner's code.
+**LIVE ATTEMPT 2026-12-28 — got further; new gap at the 2FA-method-selection step.** Validated
+live end-to-end up to MFA: self-provision ✓, password `ras/v3/token` with our DAT ✓ (again, no
+408), SIDWeb guest token ✓, and `eui/v1/initSession` reachable on **`account.t-mobile.com`** (the
+first host bug — eui was wrongly sent to brass — is fixed; the probe now also saves state *before*
+the eui calls so a failure there needs no new password login). BUT our `initSession` returns
+**`action:"chooseAuth"`** with an `authMethods` list (string method names) + `serverPubKey` +
+`capInput` — NOT the capture's direct `actions[].smsTempPinDetails[].phNumber` (= the `loginId`
+handle). The capture skipped chooseAuth because that device was **trusted** (`isTrustedDevice` in
+its initSession response); our fresh self-provisioned DAT session is not, so the server inserts a
+method-selection step. `main-*.js` handles `action==="chooseAuth"` by routing to a `chooseAuthMethod`
+page; selecting SMS then drives `sendOtp`. **Remaining RE (offline, from `main-*.js`): how the
+chooseAuth branch reaches `sendOtp` and where `loginId` comes from there** (the direct-SMS path got
+it from `smsTempPinDetails`; the chooseAuth path needs its own source — possibly a select-method
+call, or `sendOtp` keyed by the chosen method without a handle). Then update `async_eui_request_otp`
+to handle both branches and re-run phase A (password not throttled). Do not hammer `eui/v1/initSession`
+live during RE — repeated calls began returning empty responses (session degradation).
+**STRATEGIC FINDING 2026-12-28 — the chooseAuth branch is undocumented by our capture, and 2FA is
+device-dynamic.** The capture contains ONLY the trusted-device direct path (`initSession → sendOtp →
+verifyOtp`; no `/eui/v1/authenticate`, no `chooseAuth` response). `main-*.js` shows the branch is a
+full Angular state machine: `action:"chooseAuth"`/`"chooseAuthentication"` → store `authMethods` +
+`alternateAuthMethods` → `chooseAuthMethod` page → selecting a method proceeds (likely via
+`/eui/v1/authenticate`) → `routeToOtpVerify`; method names vary (`msisdn_otp`, `email_otp_verify`,
+`sms_temp_pin`, …), there are **two** `sendOtp`/`verifyOtp` request builders (login vs prospect;
+`notificationType`/`channel` pulled from app storage set at selection), and the owner reports the
+offered methods change by device and sometimes hide SMS behind an "other options" step. So a purely
+**headless** "dynamic" re-implementation = reconstructing this whole variable flow from minified JS
+with live-only validation (each variation costs a password login + an SMS) — brittle. **The robust
+alternative is a browser-driven MFA hybrid:** do the password step headless (binds our DAT, yields
+`deviceStateManagementId` + sso), then let T-Mobile's own signin web app run whatever 2FA it shows in
+a real browser *resuming our DAT-bound session via that `deviceStateManagementId`*, and capture the
+final `localhost?...` redirect → headless mint→swk→dashboard. The eui calls don't need our DAT/keys —
+only the `deviceStateManagementId` linkage makes the final sso DAT-bound — so the browser may use its
+own guest token/keys. Open risk for the hybrid: making the web app resume our `deviceStateManagementId`
+session (the `ams/v1/token?...&deviceStateManagementId=…` entry currently cold-loads to
+`defaultError` because its `appsdk.js` wants the native SDK bridge; needs RE of a non-SDK resume, or
+injecting the session into the SPA's storage). Decision pending: headless reconstruction vs browser
+hybrid.
+**RESOLVED (negative) 2026-12-29 — route E closed; swk needs the NATIVE-app login, not any login.**
+We built the ENTIRE eui web login headless and ran it live end to end with a shared device key K
+(the brass DAT's `cnf` == the SIDWeb guest token's `cnf` == one key we generate): `initSession` →
+`authenticate(password)` ✓ 200 → `sendOtp` ✓ 200 (SMS) → `verifyOtp` ✓ 200 (**2FA accepted**,
+returns an `authorizationCode`). So the login wall itself is fully cracked for the web flow. BUT the
+decisive test — a **direct `nas/v1/app/auth` call with the now-logged-in DAT-K** (swk authz is
+DAT-based + body-independent per the isolated-nas triage) — **still returned `401 Security-1001`**.
+⇒ **Completing a eui _web_ login with our shared-key DAT does NOT authorize that DAT for swk.** The
+eui web login authorizes the web/guest session (MYTMO-scoped; `verifyOtp` returns an
+`authorizationCode`, and the endpoint overrode our TWorld `clientId` to MYTMO), not our brass DAT.
+swk authorization is conferred only by the **native app's** brass `ras/v3/token` password + its
+native-SDK-bridged 2FA — which we proved (§above) is unreproducible externally. **Net: fully
+phone-free swk is not achievable by any external route we can reach** (H = bridge blocked; E = login
+works but doesn't authorize the DAT; D = donor+Frida blocked by the packer/detector). The phone-free
+**mint** still works. **Remaining realistic option: (C) same-device data path** — let the phone's own
+(natively-logged-in) DAT drive the SyncUP data poll; the headless mint stays phone-free. The full eui
+web-login protocol is now documented and the primitives are in `tlife_auth.py` (committed), useful
+reference even though E does not unlock swk.
+
+The reverse-engineering achievement stands regardless: DAT self-provision, PoP (all flavors), the
+id_token mint, the brass `ras/v3/token` password login, and the complete `eui/v1` web MFA (guest
+token, RSA field encryption, initSession/authenticate/sendOtp/verifyOtp, sdk-form-submit) are all
+reproduced headless and byte/behaviour-verified. The one thing outside reach is a server-side
+entitlement: swk honors only a DAT that logged in through the native app.
+**CORRECTION 2026-12-29 — "not reachable" was premature; one promising combination is UNTESTED.**
+The brass→eui 2FA bridge is NOT `ams/v1/token` (there is NO `ams/v1/token` GET in the capture); it is
+a **shared cookie**: brass sets `ak_bmsc` with `domain=.account.t-mobile.com`, so it is sent to the
+eui host too, and the native app shares one cookie jar between its brass HTTP and its webview — that
+is how the native eui `initSession` (carrying the brass `deviceStateManagementId`) resumed the brass
+DAT session (returned the brass sso). Every attempt we made broke this: route H did the brass password
+then eui in a **separate process / fresh jar** (no brass cookies); route E used eui `authenticate`
+for the password (so there was **no brass DAT session** to resume). **We never ran: brass
+`ras/v3/token` password (our DAT) → eui `initSession`/`sendOtp`/`verifyOtp` in ONE shared cookie jar
+with the brass `deviceStateManagementId`.** That is route H's actual, never-executed premise (our DAT
+completing a native-style password+2FA), using route E's now-working eui 2FA calls. **Test:** one jar
+— brass password (DAT, sets `ak_bmsc`) → eui `initSession`(dsmId) [expect it to resume, returning the
+brass sso + `validate_2nd_factor`, instead of `chooseAuth/["login"]`] → `sendOtp` → `verifyOtp` →
+direct `nas/v1/app/auth` with that DAT. If `initSession` resumes, the brass DAT's 2FA completes and
+swk may finally clear. Until this is run, phone-free swk is OPEN, not closed.
+**RAN 2026-12-29 — hybrid FAILED; phone-free swk re-closed (now empirically).** The one-jar hybrid
+(brass `ras/v3/token` password with our DAT [sets the shared `ak_bmsc`] → eui `initSession` with the
+brass `deviceStateManagementId`, same `aiohttp` jar) **did NOT resume** the brass session: eui
+`initSession` returned `chooseAuth / authMethods:["login"]`, `iamSessionId` null
+(`RESUMED_BRASS_SESSION=False`), and `sendOtp` then 403 `invalid_api_access`. So the shared cookie +
+dsmId are NOT the brass→eui bridge. Also ruled out: **`ivs/v1/meta` is unrelated** — its response is
+`action:"identity_meta"` (the government-ID/selfie ID-verify fraud flow: jurisdictions, "take a photo
+of your ID"), not the SMS-OTP bridge. What actually lets the native eui `initSession` resume the
+brass session (observed in the capture: req dsmId=brass, resp iamSessionId=brass sso) is therefore
+**internal to the native app/webview** (the only unreplicated steps are a 2nd brass `ras/v3/token`
+after `ivs/v1/meta` and the app's own webview/session context) — i.e. the native-SDK bridge, which we
+have shown repeatedly is not reproducible headlessly or in a plain browser. **Final: fully phone-free
+swk is not reachable** by any external means available (H bridge = native-only; E = eui web login
+doesn't authorize the brass DAT; the H+E shared-jar hybrid = eui won't resume the brass session;
+D = donor+Frida blocked). Phone-free **mint** works. Realistic path for data: **(C) same-device** DAT.
+**FORWARD PATH 2026-12-29 — "app-host helper" (productized route D; recommended).** Since the one
+blocker is the native-SDK login/2FA bridge, the robust answer is to **let the real T-Life app perform
+the login** and expose what the integration needs, instead of reproducing the bridge. Shape: a helper
+that runs the real app — either a **physical donor Android phone** (owner has spares; most robust — it
+passes Akamai + Play-Integrity/device-posture natively, which an emulator may not) or an Android
+**emulator in a container** (redroid/docker-android; risk: the app ships ARM `.so` incl. the
+`obleffycjl` packer, so x86 images need ARM translation, and `libfrida-detector`'s "device posture"
+may reject an emulator) — plus a **capture/relay** layer (a local proxy with the user CA, mitmproxy-
+style) that scrapes the app's live **swk `id_token`** + **`session-id`** (session_number) and serves
+them over a tiny local API the HA integration polls. The integration already knows how to use those
+(`TLifeApiClient` + `map_dashboard`); it just stops minting and instead reads the relayed token. Key
+point: **no key extraction / Frida needed** — the DAT private key stays in the app's keystore; we only
+relay the tokens the app itself mints, so swk is satisfied because the app's own native-logged-in DAT
+did the login. Trade-offs: the app must stay logged in (DAT ~8 days; re-login rare, needs the owner's
+SMS OTP then) and the helper is heavier than a pure integration; distribution differs (a Supervisor
+**add-on** is HA-OS/Supervised only, vs this repo's HACS custom integration — so it'd be a companion
+add-on, or a standalone service the integration points at). This cleanly reuses ALL the RE done here
+(the app does auth; the integration does data) and is the most likely route to a working, mostly-
+unattended phone-light setup. Recommended next investigation if the project continues past mint-only.
+**DECISION: browser-driven hybrid (owner's call 2026-12-28).** Plan: headless password step (binds
+our DAT, yields `deviceStateManagementId` + sso) → drive T-Mobile's own signin SPA in the built-in
+browser to run whatever 2FA it shows, resuming our session → capture the `localhost?...` redirect →
+headless mint→swk→dashboard. RE so far on the resume mechanism: `"defaultError"` and
+`"deviceStateManagementId"` are **not** in `main-*.js`, so the `defaultError` is **server-generated**
+— the `ams/v1/token` GET is rejected server-side and 302'd to `signin/v2?error=defaultError` before
+the SPA runs (it is NOT the appsdk.js bridge error, which is only on the fallback page). The eui POSTs
+resume via `deviceStateManagementId` in the **body** (no cookie) and worked headless, so the open
+question is specifically what authorizes the `ams/v1/token` *resume* entry (a session cookie set
+during the password step — the password response set only `ak_bmsc` Akamai — vs. something else).
+This can't be resolved from static files; it needs ONE clean instrumented live cycle: headless
+password → capture its `Set-Cookie`s → open `ams/v1/token` (and variants) in the browser with those
+cookies injected, watching the network for whether the SPA renders the 2FA or the server
+defaultErrors. Candidate fixes to try in that cycle: inject the password step's cookies into the
+browser for `account.t-mobile.com`; try `display` values other than `sdk`; or load the SPA and drive
+its eui calls (same-origin fetch) with our `deviceStateManagementId` directly. Needs the owner (creds
++ watching the browser + the SMS code) in one sitting.
+**LIVE 2026-12-28 (2nd cycle) — the external 2FA bridge is BLOCKED; the 2FA needs the native SDK.**
+Ran a fresh headless cycle (self-provision ✓, password `ras/v3/token` with our DAT ✓, SIDWeb guest
+✓). Findings that close the external routes: (1) headless `eui/v1/initSession` on
+`account.t-mobile.com` with our fresh `deviceStateManagementId` returns `action:"chooseAuth",
+authMethods:["login"]` — i.e. it starts a **fresh web login wanting a password**, it does NOT resume
+our brass DAT session. (2) Hitting `ams/v1/token?...&deviceStateManagementId=…&iamSessionId=…` to
+bootstrap the account-host session returns **"Unauthorized"** headless and **`defaultError`** in a
+real browser *even with a fresh session* — so it is NOT Akamai sensor; the resume simply can't be
+driven by URL/cookie. (3) The brass login's own sequence is `ras/v3/token`(password) →
+**`ivs/v1/meta`** (brass; carries `sessionJWT` + the DAT `cnf` + oauthParams) → `ras/v3/token` ×2 →
+`getProfile`; the OTP itself happens in the **account.t-mobile.com eui webview**, so the brass
+DAT-login and the account-host OTP are bridged **server-side, set up by the native asdk SDK** — a
+bridge we cannot reproduce headlessly or in a plain browser. **Conclusion:** finishing our
+self-provisioned DAT's login 2FA *externally* (headless or browser) is blocked; the 2FA requires the
+native app's SDK bridge. Phone-free **mint** still works; only the swk/data path needs this login.
+**Remaining options:** (D) donor-phone + Frida so the real app runs the native bridge using OUR DAT
+key (hard — packer/detector, see Ruled-out); (C) accept **same-device** for the data path (the
+phone's own DAT does the data poll — defeats phone-free for data but is known to work); or a
+speculative (E) use ONE key for both the brass DAT (`dat/v2`) and the eui guest-token `cnf`, drive
+the self-contained **eui web login** (B: initSession→authenticate(password)→2FA→verifyOtp→
+sdk-form-submit) fully headless, then brass mint+swk with that DAT — betting the shared device key
+bridges the eui login to swk (unproven; needs the dynamic chooseAuth headless after all).
 
 **Ruled out:** on-device Frida key extraction (T-Life's `obleffycjl` packer wipes smali
 edits; `libfrida-detector.so` reports "device posture"). Pure static RE avoided all of
