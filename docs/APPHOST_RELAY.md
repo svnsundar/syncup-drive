@@ -19,23 +19,46 @@ shared-cookie hybrid, and donor+Frida). The phone-free **id_token mint** works; 
 `swk`/data path needs the real app. So: let the app mint the tokens and relay them — **no
 key extraction** (the device private key stays in the app's keystore).
 
-## The PoP↔`cnf` caveat (why there are two strategies)
+## The PoP↔`cnf` binding — RESOLVED (2026-12-28, live): use `data`
 
 Every SyncUP data call carries a per-request **PoP** (`x-authorization`) signed by the
-RSA key the `swk` id_token is `cnf`-bound to. The relayed `swk` token is bound to the
-**app's** in-keystore key, which HA does not have. So whether HA can sign a valid PoP for
-its **own** polls depends on whether the gateway enforces that binding on data calls —
-**unproven** (the data layer has never been exercised live). The relay therefore offers
-two consumer strategies, and the live donor-phone test decides the winner:
+RSA key the data-call id_token is `cnf`-bound to. The relayed token is bound to the
+**app's** in-keystore key, which HA does not have. **Live test settled it:** replaying the
+real dashboard call with the relayed token but an **HA-signed** PoP returns
+`400 "PoP token is either invalid or has expired"` — the gateway **bind-checks the PoP
+against the token's `cnf`**. So:
+
+* ❌ The **`token`** strategy cannot work — HA can never produce a PoP the gateway accepts
+  for the app-bound token. (The code path is kept for completeness and documentation.)
+* ✅ The **`data`** strategy is the one that works, and is the default: serve the app's
+  own cached dashboard (the app signed its PoP correctly). Proven end-to-end — the
+  integration's `map_dashboard` over `/vehicles` produced the real vehicle.
+
+> **`swk` is also not the gatekeeper it seemed.** In the same session the app polled the
+> dashboard with a plain, non-`swk` id_token (`amr=[password, sms_temp_pin]`) → **200**,
+> and made no `nas/v1/app/auth` call. The data gateway accepts a completed-login id_token;
+> the hard wall is the **PoP↔`cnf` binding**, not `swk`. (See KNOWLEDGE_BASE §8b.)
+
+### Freshness (the real operational constraint)
+
+The `data` strategy serves whatever dashboard the **app itself** last fetched. The app
+fetches `fetch/dashboard` on login and while its **SyncUP DRIVE screen is foregrounded**
+(it keeps a SignalR channel live there); backgrounded, it stops. So for fresh data on
+HA's schedule, keep T-Life **open on the DRIVE screen** on the donor with the screen
+awake (Developer options → *Stay awake while charging*). When the app isn't on that
+screen, HA serves the last cached value until the app refreshes it.
+
+The relay offers two consumer strategies regardless (the live test picked `data`):
 
 | Strategy | How HA gets vehicle data | Needs the app's key? | Freshness |
 |---|---|---|---|
 | `data` | Maps the relay's cached copy of the **app's own** `fetch/dashboard` response | No — always valid | As fresh as the app's own polling |
-| `token` | Fetches the live `swk` token + `session-id` and does the normal dashboard poll, signing the PoP with **HA's own** key | No, but **fails if the gateway bind-checks PoP↔`cnf`** | Fresh on demand |
-| `auto` (default) | Tries `data`; falls back to `token` when the cache is empty | — | — |
+| `token` | Fetches the live token + `session-id` and does the dashboard poll, signing the PoP with **HA's own** key | **Yes, effectively** — proven to 400 ("PoP invalid"); does not work | — |
+| `auto` | Tries `data`; falls back to `token` when the cache is empty | — | — |
 
-Start with `auto`. If the `token` poll returns 401/403 on the dashboard, the gateway is
-bind-checking and only `data` can work; pin the strategy to `data`.
+Use **`data`** (the default). `token` is kept only to document the attempt; `auto` is
+equivalent to `data` in practice, but makes one doomed gateway call whenever the cache is
+still empty, so prefer `data` outright.
 
 ## Distribution choice
 

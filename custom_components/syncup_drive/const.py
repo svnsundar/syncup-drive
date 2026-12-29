@@ -118,7 +118,11 @@ RELAY_STRATEGIES: Final[list[str]] = [
 ]
 
 DEFAULT_RELAY_URL: Final = "http://127.0.0.1:8787"
-DEFAULT_RELAY_STRATEGY: Final = RELAY_STRATEGY_AUTO
+# Default to the key-free data cache: the ``token`` strategy is proven non-viable
+# (2026-12-28 live — the gateway bind-checks the PoP against the token's ``cnf``, which is
+# the app's in-keystore key, so an HA-signed PoP is rejected 400 "PoP token invalid"). See
+# docs/APPHOST_RELAY.md.
+DEFAULT_RELAY_STRATEGY: Final = RELAY_STRATEGY_DATA
 
 CONF_REDACT_COORDINATES: Final = "redact_coordinates"
 

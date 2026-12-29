@@ -58,8 +58,12 @@ proven and implemented.
 T-Life app on a donor phone mint the `swk` tokens and relaying them to HA — is
 implemented end to end as a new auth mode (`AUTH_TLIFE_RELAY`): a standalone local relay
 service (scratchpad, never committed) plus HA's consumer side
-(`relay_client.py`, config-flow + wiring), with offline tests. **Not yet proven live**
-on the donor phone. See [`APPHOST_RELAY.md`](APPHOST_RELAY.md) and §9 question #2(C).
+(`relay_client.py`, config-flow + wiring), with offline tests. **Proven live 2026-12-28**
+on the donor phone (TCL T807W): the relay captured the real app's live token + dashboard
+and the integration's `map_dashboard` produced the actual vehicle (data strategy). In the
+same run the DRIVE dashboard was seen returning **200 with a non-`swk` id_token**, so the
+`swk` requirement in §8b is conditional, not hard (see the §8b live-finding note). See
+[`APPHOST_RELAY.md`](APPHOST_RELAY.md) and §9 question #2(C).
 
 ---
 
@@ -284,6 +288,33 @@ are now **implemented and the PoP/ehts are byte-verified** against the capture:
 
 ### 8b. The `swk` upgrade — now fully wired (2026-12-28)
 
+> **LIVE FINDING 2026-12-28 (donor-phone capture) — `swk` is OPTIONAL for the DRIVE
+> data path, not required.** A fresh real-app login on the donor phone (same build
+> 12.6.1/164849, owner's account) polled `POST syncup/v3/auth/fetch/dashboard` → **200**
+> with the **base** id_token (`amr=[password, sms_temp_pin]`, `token_type=id_token`,
+> `cnf`-bound) and made **no `nas/v1/app/auth` call at all**. The original capture
+> (`cap/flows.mitm`) *did* do the nas upgrade and used an `amr=[…, swk]` token — so both
+> an swk and a non-swk id_token are accepted on the dashboard (both 200). ⇒ The "rejects
+> 401 without swk" claim below is **contradicted**: the swk upgrade is conditional
+> (device-trust / feature-gated), not a hard gate for DRIVE telemetry. The
+> `async_nas_app_auth` machinery stays (valid when the app *does* swk, harmless
+> otherwise), but a completed-login base id_token appears sufficient. **Lead for the
+> headless path:** if a headless-minted id_token carries `amr=[password, sms_temp_pin]`,
+> it may poll the dashboard directly — worth a dedicated live test (the swk/entitlement
+> wall in §9 may not actually block DRIVE data). The app-host relay captures whichever
+> token the app currently uses, so it is unaffected either way.
+>
+> **The real hard wall is the PoP↔`cnf` binding (also live 2026-12-28).** Replaying the
+> dashboard call with the relayed (app-`cnf`-bound) token but an **HA-signed** PoP returns
+> `400 "PoP token is either invalid or has expired"` — the gateway verifies the PoP
+> signature against the token's `cnf`, which is the app's in-keystore key. So HA can never
+> sign a valid PoP for a relayed token: the relay's **`data`** strategy (serve the app's
+> own signed-and-cached dashboard) is the only viable one; the **`token`** strategy is
+> dead. This same binding is why phone-free DATA is likely still blocked even though `swk`
+> isn't required — a headless-minted id_token is `cnf`-bound to HA's key, but the *mint*
+> works, so the open question is only whether a headless base id_token's PoP (HA's key,
+> matching its own `cnf`) is accepted; worth the dedicated test noted above.
+
 **The SyncUP gateway rejects (401) the raw `ras/v3/token` id_token.** The data calls use a
 **device-key-attested** id_token whose `amr` includes **`swk`**, minted by a further call
 that is **now implemented end-to-end** (`tlife_auth.async_nas_app_auth`), with every field
@@ -377,12 +408,14 @@ structure/crypto are offline-verified against the capture.
    the app's sso-mint — **proven to work (#1)** but needs the instrumented app and is not a
    normal-user flow. C is the only path with no known blocker; the open work is making it
    practical (e.g. a documented one-time capture, or a lighter interception than full MITM).
-   **The app-host relay (2026-12-28) is C productised:** rather than minting in HA from a
-   captured sso, a donor phone runs the app continuously and a local relay serves its live
-   `swk` token / decoded dashboard to HA (`AUTH_TLIFE_RELAY`). Implemented + offline-tested;
-   the remaining live verification is the donor-phone end-to-end (a real vehicle in HA), and
-   whether the gateway bind-checks the data-call PoP↔`cnf` (decides `token` vs `data`
-   strategy — see [`APPHOST_RELAY.md`](APPHOST_RELAY.md)).
+   **The app-host relay (2026-12-28) is C productised, and PROVEN LIVE:** a donor phone
+   (TCL T807W) runs the app and a local relay serves its decoded dashboard to HA
+   (`AUTH_TLIFE_RELAY`); the integration's `map_dashboard` produced the real vehicle via the
+   **`data`** strategy. The PoP↔`cnf` question is **answered: the gateway bind-checks** (an
+   HA-signed PoP → `400 "PoP token invalid"`), so the `token` strategy is dead and `data` is
+   the only one (and the default). Operational cost: `data` is only as fresh as the app's own
+   polling, so the donor must keep the T-Life DRIVE screen foregrounded/awake. See
+   [`APPHOST_RELAY.md`](APPHOST_RELAY.md).
 3. **Reconcile the password endpoint** (§5c): app uses `ras/v3/token`+long PoP; integration
    uses `ras/v3/code`+4-header. Confirm whether HA must use `ras/v3/code`.
 
