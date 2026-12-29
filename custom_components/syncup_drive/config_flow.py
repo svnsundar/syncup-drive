@@ -29,6 +29,9 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -36,6 +39,7 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     AUTH_TLIFE_POP,
+    AUTH_TLIFE_RELAY,
     CONF_AUTH_MODE,
     CONF_BASE_URL,
     CONF_DAT,
@@ -47,6 +51,9 @@ from .const import (
     CONF_ORIGINATOR_TOKEN,
     CONF_POP_PRIVATE_KEY,
     CONF_REDACT_COORDINATES,
+    CONF_RELAY_AUTH_TOKEN,
+    CONF_RELAY_STRATEGY,
+    CONF_RELAY_URL,
     CONF_SCAN_INTERVAL,
     CONF_SESSION_ID,
     CONF_SSO_SESSION_ID,
@@ -55,15 +62,18 @@ from .const import (
     CONF_VERIFY_SSL,
     DEFAULT_NAME,
     DEFAULT_REDACT_COORDINATES,
+    DEFAULT_RELAY_STRATEGY,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
     MODE_TLIFE_API,
+    RELAY_STRATEGIES,
     TLIFE_BASE_URL,
     TLIFE_DAT_BASE_URL,
 )
 from .pop import generate_device_key, load_private_key, private_key_to_pem
+from .relay_client import async_relay_reachable
 from .tlife_auth import (
     RasLoginError,
     async_mint_id_token,
@@ -79,6 +89,16 @@ CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 CONF_REDIRECT_URL = "redirect_url"
 CONF_CAPTURED_SESSION = "captured_session"
+
+
+def _strategy_selector() -> SelectSelector:
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=list(RELAY_STRATEGIES),
+            mode=SelectSelectorMode.DROPDOWN,
+            translation_key="relay_strategy",
+        )
+    )
 
 
 def _encode_signin_url(url: str) -> str:
@@ -178,11 +198,25 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
             username = (user_input.get(CONF_USERNAME) or "").strip()
             password = user_input.get(CONF_PASSWORD) or ""
             captured = (user_input.get(CONF_CAPTURED_SESSION) or "").strip()
+            relay_url = (user_input.get(CONF_RELAY_URL) or "").strip()
             scan_interval = int(
                 user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
             )
             name = (user_input.get(CONF_NAME) or DEFAULT_NAME).strip()
 
+            if relay_url:
+                self._pending = {
+                    CONF_NAME: name,
+                    CONF_SCAN_INTERVAL: scan_interval,
+                }
+                return await self._async_setup_relay(
+                    relay_url,
+                    strategy=(
+                        user_input.get(CONF_RELAY_STRATEGY) or DEFAULT_RELAY_STRATEGY
+                    ),
+                    auth_token=(user_input.get(CONF_RELAY_AUTH_TOKEN) or "").strip(),
+                    errors=errors,
+                )
             if captured:
                 self._pending = {
                     CONF_NAME: name,
@@ -206,18 +240,79 @@ class SyncUpDriveConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     def _user_schema(self) -> vol.Schema:
-        """Entry schema: a captured session, or username + password."""
+        """Entry schema: a captured session, username + password, or an app-host relay."""
         return vol.Schema(
             {
                 vol.Optional(CONF_CAPTURED_SESSION, default=""): TextSelector(),
                 vol.Optional(CONF_USERNAME, default=""): TextSelector(),
                 vol.Optional(CONF_PASSWORD, default=""): _password_selector(),
+                vol.Optional(CONF_RELAY_URL, default=""): TextSelector(),
+                vol.Optional(
+                    CONF_RELAY_STRATEGY, default=DEFAULT_RELAY_STRATEGY
+                ): _strategy_selector(),
+                vol.Optional(CONF_RELAY_AUTH_TOKEN, default=""): _password_selector(),
                 vol.Optional(CONF_NAME, default=DEFAULT_NAME): TextSelector(),
                 vol.Optional(
                     CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL
                 ): _scan_interval_selector(),
             }
         )
+
+    async def _async_setup_relay(
+        self,
+        relay_url: str,
+        *,
+        strategy: str,
+        auth_token: str,
+        errors: dict[str, str],
+    ) -> ConfigFlowResult:
+        """Create an app-host relay entry after confirming the relay is reachable.
+
+        No T-Mobile login happens here: the real T-Life app on the donor phone mints the
+        tokens and the relay serves them. HA only generates its own device key (used to
+        sign the per-request PoP in the ``token`` strategy; harmless for ``data``).
+        """
+        from .api import SyncUpDriveAuthError, SyncUpDriveConnectionError
+
+        await self.async_set_unique_id(f"relay:{relay_url.lower()}")
+        self._abort_if_unique_id_configured()
+
+        session = async_get_clientsession(self.hass)
+        try:
+            reachable = await async_relay_reachable(
+                session, relay_url, auth_token=auth_token or None
+            )
+        except SyncUpDriveAuthError as err:
+            _LOGGER.warning("SyncUP DRIVE relay rejected the shared secret: %s", err)
+            errors["base"] = "relay_auth"
+            return self._reshow(errors)
+        except SyncUpDriveConnectionError as err:
+            _LOGGER.warning("SyncUP DRIVE relay was unreachable: %s", err)
+            errors["base"] = "relay_unreachable"
+            return self._reshow(errors)
+        if not reachable:
+            errors["base"] = "relay_unreachable"
+            return self._reshow(errors)
+
+        rsa_pem, _dh_pem = self._load_or_generate_keys().to_pems()
+        if strategy not in RELAY_STRATEGIES:
+            strategy = DEFAULT_RELAY_STRATEGY
+        data = {
+            CONF_MODE: MODE_TLIFE_API,
+            CONF_NAME: self._pending.get(CONF_NAME, DEFAULT_NAME),
+            CONF_AUTH_MODE: AUTH_TLIFE_RELAY,
+            CONF_BASE_URL: TLIFE_BASE_URL,
+            CONF_VERIFY_SSL: True,
+            CONF_REDACT_COORDINATES: DEFAULT_REDACT_COORDINATES,
+            CONF_SCAN_INTERVAL: self._pending.get(
+                CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
+            ),
+            CONF_RELAY_URL: relay_url,
+            CONF_RELAY_STRATEGY: strategy,
+            CONF_RELAY_AUTH_TOKEN: auth_token,
+            CONF_POP_PRIVATE_KEY: rsa_pem,
+        }
+        return self.async_create_entry(title=data[CONF_NAME], data=data)
 
     async def _async_seed_from_session(
         self, captured: str, errors: dict[str, str]

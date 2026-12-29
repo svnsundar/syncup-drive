@@ -25,12 +25,17 @@ AUTH_BEARER: Final = "bearer"
 AUTH_OAUTH2_REFRESH: Final = "oauth2_refresh"
 # Sender-constrained T-Life auth: access token + per-request PoP (x-authorization).
 AUTH_TLIFE_POP: Final = "tlife_pop"
+# App-host relay: a local service (fed by the real T-Life app on a donor phone)
+# supplies the live ``swk`` id_token + session-id, or decoded dashboard data. HA does
+# not mint; it polls the relay. See docs/APPHOST_RELAY.md.
+AUTH_TLIFE_RELAY: Final = "tlife_relay"
 
 AUTH_MODES: Final[list[str]] = [
     AUTH_NONE,
     AUTH_BEARER,
     AUTH_OAUTH2_REFRESH,
     AUTH_TLIFE_POP,
+    AUTH_TLIFE_RELAY,
 ]
 
 # --- T-Life (com.tmobile.tuesdays) SyncUP DRIVE backend --------------------------
@@ -95,6 +100,26 @@ CONF_SESSION_ID: Final = "session_id"  # ras/v3/token ``session_number`` resp he
 CONF_PARTICIPANT_KEY: Final = "participant_key"  # profile ``x-kyobi-participantkey``
 CONF_KYOBI_DEVICE_ID: Final = "kyobi_device_id"  # client-generated 16-hex x-kyobi-deviceid
 
+# App-host relay (auth_mode == AUTH_TLIFE_RELAY). The relay is a local service the
+# owner runs next to the real T-Life app on a donor phone; it captures the app's live
+# ``swk`` credentials and/or decoded dashboard data and serves them over localhost HTTP.
+CONF_RELAY_URL: Final = "relay_url"  # base URL of the local relay, e.g. http://127.0.0.1:8787
+CONF_RELAY_STRATEGY: Final = "relay_strategy"  # "data" | "token" | "auto"
+CONF_RELAY_AUTH_TOKEN: Final = "relay_auth_token"  # optional shared secret for the relay
+
+# Relay strategies.
+RELAY_STRATEGY_DATA: Final = "data"  # consume the relay's decoded dashboard cache (key-free)
+RELAY_STRATEGY_TOKEN: Final = "token"  # poll the API directly with the relayed swk token
+RELAY_STRATEGY_AUTO: Final = "auto"  # prefer the data cache; fall back to the token poll
+RELAY_STRATEGIES: Final[list[str]] = [
+    RELAY_STRATEGY_DATA,
+    RELAY_STRATEGY_TOKEN,
+    RELAY_STRATEGY_AUTO,
+]
+
+DEFAULT_RELAY_URL: Final = "http://127.0.0.1:8787"
+DEFAULT_RELAY_STRATEGY: Final = RELAY_STRATEGY_AUTO
+
 CONF_REDACT_COORDINATES: Final = "redact_coordinates"
 
 # Defaults
@@ -134,6 +159,7 @@ TO_REDACT_CONFIG: Final[set[str]] = {
     CONF_SESSION_ID,
     CONF_PARTICIPANT_KEY,
     CONF_KYOBI_DEVICE_ID,
+    CONF_RELAY_AUTH_TOKEN,
     "access_token",
     "authorization",
     "x-api-key",

@@ -54,6 +54,13 @@ What is **proven live**, what is **not**, and the decisive open questions are in
 [§9](#9-proven--unproven--open-questions). Do not re-derive anything in §4/§6; those are
 proven and implemented.
 
+**Forward path now in code (2026-12-28):** the **app-host relay** — letting the real
+T-Life app on a donor phone mint the `swk` tokens and relaying them to HA — is
+implemented end to end as a new auth mode (`AUTH_TLIFE_RELAY`): a standalone local relay
+service (scratchpad, never committed) plus HA's consumer side
+(`relay_client.py`, config-flow + wiring), with offline tests. **Not yet proven live**
+on the donor phone. See [`APPHOST_RELAY.md`](APPHOST_RELAY.md) and §9 question #2(C).
+
 ---
 
 ## 3. Repo & branch state (precise, as of 2026-12-27)
@@ -222,6 +229,7 @@ along with their blueprint and `update_vehicle_state` service. The only service 
 | `auth.py` | `AuthConfig` + `SyncUpDriveAuthManager`: headless DAT + id_token refresh, persistence across restarts |
 | `config_flow.py` | guided setup: credentials → self-provision → browser-assisted MFA (shows the sign-in URL, takes the pasted `localhost` redirect) → finalize; plus reauth + options |
 | `tlife.py` | `TLifeApiClient`: POSTs `fetch/dashboard`, maps DRIVE "things" → `VehicleState` |
+| `relay_client.py` | **App-host relay** consumer (`AUTH_TLIFE_RELAY`): `TLifeRelayClient` (`data`/`token`/`auto` strategies), `RelayAuthManager` (feeds `TLifeApiClient` the relayed swk token + session), token/dashboard/health fetch helpers. HA-free leaf. See [`APPHOST_RELAY.md`](APPHOST_RELAY.md) |
 | `api.py` | generic REST client + `endpoint_profile` parser (legacy `bearer`/`oauth2` path; present + tested but **not** wired into the guided flow) |
 | `const.py` | hosts, endpoints, `CONF_*`, `AUTH_*`, diagnostics redaction sets |
 | `coordinator.py`, `__init__.py` | coordinator + setup wiring + `refresh` service |
@@ -369,6 +377,12 @@ structure/crypto are offline-verified against the capture.
    the app's sso-mint — **proven to work (#1)** but needs the instrumented app and is not a
    normal-user flow. C is the only path with no known blocker; the open work is making it
    practical (e.g. a documented one-time capture, or a lighter interception than full MITM).
+   **The app-host relay (2026-12-28) is C productised:** rather than minting in HA from a
+   captured sso, a donor phone runs the app continuously and a local relay serves its live
+   `swk` token / decoded dashboard to HA (`AUTH_TLIFE_RELAY`). Implemented + offline-tested;
+   the remaining live verification is the donor-phone end-to-end (a real vehicle in HA), and
+   whether the gateway bind-checks the data-call PoP↔`cnf` (decides `token` vs `data`
+   strategy — see [`APPHOST_RELAY.md`](APPHOST_RELAY.md)).
 3. **Reconcile the password endpoint** (§5c): app uses `ras/v3/token`+long PoP; integration
    uses `ras/v3/code`+4-header. Confirm whether HA must use `ras/v3/code`.
 
@@ -406,8 +420,9 @@ scratchpad on `/`).
 ## 11. Standing conventions
 
 - **Never commit** `flows.mitm`, tokens, DATs, `sso_session_id`/`user_id`, device UIDs,
-  real IMEI, VINs, GPS, app bundles, or raw captures. Analysis scripts live in the
-  session scratchpad, not the repo. Structure and local paths only in committed docs.
+  real IMEI, VINs, GPS, app bundles, or raw captures. Analysis **and capture/relay**
+  scripts (e.g. the app-host relay, which handles live tokens) live in the session
+  scratchpad, not the repo. Structure and local paths only in committed docs.
 - Live calls to `brass.account.t-mobile.com` use the owner's **own** account for
   interop — allowed, but **minimize** them; repeated password attempts get throttled
   (`408 Request Timeout` / rate-limit). Space them out; prefer the isolated mint probe
@@ -428,6 +443,7 @@ scratchpad on `/`).
 | **this file** | overview, status, repo/branch state, auth-model summary, login wall, open questions, local workspace, conventions |
 | [`TLIFE_RECON_FINDINGS.md`](TLIFE_RECON_FINDINGS.md) | backend hosts, the `syncup/v3/auth/*` endpoint table, two-app architecture, historical recon & dead ends |
 | [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md) | the proven DAT + PoP crypto spec (DH group, KDF, `Device_Attributes`, both PoP flavors) |
+| [`APPHOST_RELAY.md`](APPHOST_RELAY.md) | the app-host relay forward path: rationale, PoP↔`cnf` caveat, relay endpoint contract, donor-phone + HA setup |
 | [`API_DISCOVERY.md`](API_DISCOVERY.md) | how to capture your own T-Life session and redact it (RE/developer toolkit) |
 | [`../README.md`](../README.md) | user-facing install + entities |
 
