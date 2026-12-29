@@ -62,20 +62,27 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-def _load_integration_modules() -> tuple[Any, Any, Any]:
-    """Import the HA-free leaf modules (const, tlife_auth, tlife_dat).
+def _load_integration_modules() -> dict[str, Any]:
+    """Import the HA-free integration modules the probe drives.
+
+    Returns the modules needed for the id_token mint (``const``, ``tlife_auth``,
+    ``tlife_dat``) and, for the full-chain (``--full``) mode, the data-layer modules
+    (``pop``, ``auth``, ``tlife``; ``api``/``models`` load transitively). None of these
+    import Home Assistant at module scope.
 
     Normal import succeeds under Home Assistant or under pytest (where conftest stubs
     ``homeassistant``/``voluptuous``/``aiohttp``). Standalone — a plain venv or CI with
     only ``cryptography``/``pyjwt`` — importing the package would run its ``__init__``
-    and pull in Home Assistant, so we instead load the three leaf files directly,
-    without executing the package ``__init__``. The leaves import no Home Assistant at
-    module scope, so this is safe.
+    and pull in Home Assistant, so we register a package *shell* (with ``__path__``) so
+    the real ``__init__`` never executes, then load each leaf file directly. Submodule
+    imports between leaves (``from .pop import …``) then resolve through that shell.
     """
+    names = ("const", "tlife_dat", "tlife_auth", "pop", "api", "models", "auth", "tlife")
     try:
-        from custom_components.syncup_drive import const, tlife_auth, tlife_dat
+        import importlib
 
-        return const, tlife_auth, tlife_dat
+        pkg = importlib.import_module("custom_components.syncup_drive")
+        return {name: importlib.import_module(f"{pkg.__name__}.{name}") for name in names}
     except ModuleNotFoundError:
         pass
 
@@ -107,16 +114,22 @@ def _load_integration_modules() -> tuple[Any, Any, Any]:
         spec.loader.exec_module(module)
         return module
 
-    const = _load("const")
-    _load("tlife_dat")  # populate sys.modules for tlife_auth's lazy relative import
-    tlife_auth = _load("tlife_auth")
-    tlife_dat = sys.modules[f"{pkg}.tlife_dat"]
-    return const, tlife_auth, tlife_dat
+    # Load in dependency order so each leaf's relative imports are already resolved.
+    return {name: _load(name) for name in names}
 
 
-_const, _tlife_auth, _tlife_dat = _load_integration_modules()
+_mods = _load_integration_modules()
+_const = _mods["const"]
+_tlife_auth = _mods["tlife_auth"]
+_tlife_dat = _mods["tlife_dat"]
+_pop = _mods["pop"]
+_auth = _mods["auth"]
+_tlife = _mods["tlife"]
 
 TLIFE_DAT_BASE_URL: str = _const.TLIFE_DAT_BASE_URL
+TLIFE_BASE_URL: str = _const.TLIFE_BASE_URL
+TLIFE_EP_DASHBOARD: str = _const.TLIFE_EP_DASHBOARD
+AUTH_TLIFE_POP: str = _const.AUTH_TLIFE_POP
 CONF_DAT: str = _const.CONF_DAT
 CONF_DAT_DEVICE_ID: str = _const.CONF_DAT_DEVICE_ID
 CONF_DH_PRIVATE_KEY: str = _const.CONF_DH_PRIVATE_KEY
@@ -125,12 +138,21 @@ CONF_SSO_SESSION_ID: str = _const.CONF_SSO_SESSION_ID
 CONF_USER_ID: str = _const.CONF_USER_ID
 
 async_mint_id_token = _tlife_auth.async_mint_id_token
+async_nas_app_auth = _tlife_auth.async_nas_app_auth
 decode_jwt_exp = _tlife_auth.decode_jwt_exp
 token_seconds_remaining = _tlife_auth.token_seconds_remaining
 
 DatProvisionError = _tlife_dat.DatProvisionError
 DeviceKeyMaterial = _tlife_dat.DeviceKeyMaterial
 self_provision_dat = _tlife_dat.self_provision_dat
+
+generate_device_key = _pop.generate_device_key
+load_private_key = _pop.load_private_key
+private_key_to_pem = _pop.private_key_to_pem
+
+AuthConfig = _auth.AuthConfig
+SyncUpDriveAuthManager = _auth.SyncUpDriveAuthManager
+TLifeApiClient = _tlife.TLifeApiClient
 
 
 class ProbeError(Exception):
@@ -361,9 +383,196 @@ async def mint_from_material(
     }
 
 
+def _swk_amr(token: str) -> list[str]:
+    """Return the ``amr`` claim of the swk id_token as a list (the binding signal)."""
+    amr = _tlife_auth._jwt_claims(token).get("amr")
+    if isinstance(amr, str):
+        return amr.split()
+    if isinstance(amr, list):
+        return [str(x) for x in amr]
+    return []
+
+
+def _amr_completed(amr_status: dict[str, Any]) -> bool:
+    """True when both ``swkr`` and ``swk`` report ``status == "completed"``."""
+
+    def done(key: str) -> bool:
+        node = amr_status.get(key)
+        return isinstance(node, dict) and str(node.get("status", "")).lower() == "completed"
+
+    return done("swkr") and done("swk")
+
+
+async def full_chain_from_material(
+    session: Any,
+    material: dict[str, Any],
+    *,
+    base_url: str,
+    data_base_url: str,
+    dashboard_endpoint: str,
+    timeout: float = 15.0,
+    provision: bool = False,
+) -> dict[str, Any]:
+    """Drive the whole live data path and verify the swk upgrade + dashboard.
+
+    DAT self-provision (optional) → ``async_mint_id_token`` → ``async_nas_app_auth``
+    (swk) → the real :class:`TLifeApiClient` profile bootstrap + ``fetch/dashboard`` →
+    ``map_dashboard``. Reuses the integration's own code at every hop, so a green run
+    proves the integration's data poll works with these inputs. Returns a summary with
+    an ``nas`` section (``amr_status`` + the token's ``amr`` claim) and a ``dashboard``
+    section (HTTP ok + mapped vehicles).
+    """
+    try:
+        keys = DeviceKeyMaterial.from_pems(
+            material[CONF_POP_PRIVATE_KEY], material[CONF_DH_PRIVATE_KEY]
+        )
+    except (DatProvisionError, ValueError) as err:
+        raise ProbeError(f"could not load device keys: {err}") from err
+
+    dat = material.get(CONF_DAT)
+    device_id = material.get(CONF_DAT_DEVICE_ID)
+
+    if provision:
+        print("→ self-provisioning a fresh DAT (ignoring any supplied DAT)…")
+        try:
+            prov = await self_provision_dat(session, base_url, keys)
+        except DatProvisionError as err:
+            raise ProbeError(f"DAT self-provision failed: {err}") from err
+        dat = prov.dat
+        device_id = prov.device_id_b64
+        print(f"  DAT minted ({_redact(dat)}), device-id {_redact(device_id)}")
+
+    # 1. Mint the 1-hour id_token (surfaces access_token / sessionJWT / ban / msisdn).
+    print(
+        "→ minting id_token via ras/v3/token "
+        f"(sso {_redact(material[CONF_SSO_SESSION_ID])}, "
+        f"user {_redact(material[CONF_USER_ID])})…"
+    )
+    minted = await async_mint_id_token(
+        session,
+        base_url,
+        dat=dat,
+        device_id_b64=device_id,
+        user_id=material[CONF_USER_ID],
+        sso_session_id=material[CONF_SSO_SESSION_ID],
+        rsa_private_key=keys.rsa_private,
+        timeout=timeout,
+    )
+    print(
+        f"  id_token minted (ttl {token_seconds_remaining(minted.id_token)}s); "
+        f"ban {'present' if minted.ban else 'MISSING'}, "
+        f"msisdn {'present' if minted.msisdn else 'MISSING'}, "
+        f"sessionJWT {'present' if minted.session_jwt else 'MISSING'}, "
+        f"session-id {'present' if minted.session_number else 'MISSING'}"
+    )
+
+    # 2. Upgrade to the device-key-attested (swk) id_token the gateway requires.
+    device_auth_key = load_private_key(private_key_to_pem(generate_device_key()))
+    print("→ upgrading to the swk id_token via nas/v1/app/auth…")
+    nas_details: dict[str, Any] = {}
+    swk_token = await async_nas_app_auth(
+        session,
+        base_url,
+        dat=dat,
+        device_id_b64=device_id,
+        rsa_private_key=keys.rsa_private,
+        device_auth_private_key=device_auth_key,
+        user_id=minted.user_id or material[CONF_USER_ID],
+        msisdn=minted.msisdn or "",
+        ban=minted.ban or "",
+        session_jwt=minted.session_jwt or "",
+        timeout=timeout,
+        details=nas_details,
+    )
+    amr_status = nas_details.get("amr_status", {})
+    amr_claim = _swk_amr(swk_token)
+    completed = _amr_completed(amr_status)
+    print(
+        f"  nas HTTP {nas_details.get('http_status')}, "
+        f"amrStatus completed={completed}, token amr={amr_claim or '(none)'}"
+    )
+
+    # 3. Poll the dashboard through the real client (profile bootstrap + fetch + map).
+    print("→ polling fetch/dashboard through TLifeApiClient (profile bootstrap + map)…")
+    config = AuthConfig(
+        mode=AUTH_TLIFE_POP,
+        token=swk_token,
+        originator_token=swk_token,
+        expires_at=decode_jwt_exp(swk_token),
+        pop_private_key_pem=material[CONF_POP_PRIVATE_KEY],
+        dh_private_key_pem=material[CONF_DH_PRIVATE_KEY],
+        dat=dat,
+        dat_device_id=device_id,
+        dat_base_url=base_url,
+        user_id=minted.user_id or material[CONF_USER_ID],
+        sso_session_id=minted.sso_session_id,
+        session_id=minted.session_number,
+    )
+    manager = SyncUpDriveAuthManager(config, timeout=timeout)
+    client = TLifeApiClient(
+        session,
+        manager,
+        base_url=data_base_url,
+        dashboard_endpoint=dashboard_endpoint,
+        timeout=timeout,
+    )
+    dashboard_ok = True
+    dashboard_error: str | None = None
+    vehicles: dict[str, Any] = {}
+    try:
+        vehicles = await client.async_fetch_vehicles()
+    except Exception as err:  # surface the gateway's rejection, don't crash the probe
+        dashboard_ok = False
+        dashboard_error = f"{type(err).__name__}: {err}"
+        print(f"  dashboard FAILED: {dashboard_error}")
+    else:
+        located = sum(1 for v in vehicles.values() if getattr(v, "location", None))
+        print(f"  dashboard 200 → {len(vehicles)} vehicle(s), {located} with location")
+
+    return {
+        "ok": dashboard_ok and completed and bool(vehicles),
+        "id_token_ttl_seconds": (
+            None
+            if token_seconds_remaining(minted.id_token) is None
+            else round(token_seconds_remaining(minted.id_token))
+        ),
+        "nas": {
+            "http_status": nas_details.get("http_status"),
+            "amr_status": amr_status,
+            "amr_completed": completed,
+            "token_amr": amr_claim,
+        },
+        "dashboard": {
+            "ok": dashboard_ok,
+            "error": dashboard_error,
+            "vehicle_count": len(vehicles),
+            "vehicles": {
+                vid: {
+                    "name": getattr(v, "name", None),
+                    "has_location": bool(getattr(v, "location", None)),
+                    "latitude": getattr(getattr(v, "location", None), "latitude", None),
+                    "longitude": getattr(getattr(v, "location", None), "longitude", None),
+                }
+                for vid, v in vehicles.items()
+            },
+        },
+        "sso_rolled": minted.sso_session_id != material[CONF_SSO_SESSION_ID],
+    }
+
+
 async def run_probe(args: argparse.Namespace, session: Any) -> dict[str, Any]:
-    """Resolve inputs from ``args`` and mint."""
+    """Resolve inputs from ``args`` and run the requested probe (mint or full chain)."""
     material = gather_inputs(args)
+    if args.full:
+        return await full_chain_from_material(
+            session,
+            material,
+            base_url=args.base_url,
+            data_base_url=args.data_base_url,
+            dashboard_endpoint=args.dashboard_endpoint,
+            timeout=args.timeout,
+            provision=args.provision or args.generate_keys,
+        )
     return await mint_from_material(
         session,
         material,
@@ -373,8 +582,37 @@ async def run_probe(args: argparse.Namespace, session: Any) -> dict[str, Any]:
     )
 
 
+def print_full_summary(result: dict[str, Any]) -> None:
+    """Print a secret-safe PASS/FAIL summary of the full data-path verification."""
+    nas = result["nas"]
+    dash = result["dashboard"]
+    print("\n=== swk data-path verification ===")
+    a = "PASS" if nas["amr_completed"] else "FAIL"
+    print(
+        f"  (a) nas/v1/app/auth swk upgrade: {a} "
+        f"(HTTP {nas['http_status']}, amrStatus={nas['amr_status'] or '(none)'}, "
+        f"token amr={nas['token_amr'] or '(none)'})"
+    )
+    b = "PASS" if dash["ok"] else "FAIL"
+    detail = dash["error"] if dash["error"] else f"{dash['vehicle_count']} vehicle(s)"
+    print(f"  (b) fetch/dashboard 200: {b} ({detail})")
+    located = [v for v in dash["vehicles"].values() if v["has_location"]]
+    c = "PASS" if located else ("PARTIAL" if dash["vehicles"] else "FAIL")
+    print(f"  (c) map_dashboard → VehicleState: {c} "
+          f"({len(dash['vehicles'])} mapped, {len(located)} with location)")
+    for vid, v in dash["vehicles"].items():
+        loc = "yes" if v["has_location"] else "no"
+        print(f"      • {v['name'] or vid}: location={loc}")
+    verdict = "✓ ALL GREEN" if result["ok"] else "✗ NOT fully green"
+    print(f"\n{verdict} — swk upgrade {'and ' if result['ok'] else ''}"
+          f"dashboard {'both verified live' if result['ok'] else 'see above'}.")
+
+
 def print_summary(result: dict[str, Any], *, show_token: bool) -> None:
     """Print a human-readable, secret-safe summary of a successful mint."""
+    if "nas" in result:
+        print_full_summary(result)
+        return
     print("\n✓ id_token mint OK — the ras/v3/token link works with these inputs.")
     ttl = result["id_token_ttl_seconds"]
     if ttl is not None:
@@ -416,7 +654,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="self-provision a fresh DAT first (also exercises the brass dat/v2 path)",
     )
-    parser.add_argument("--base-url", default=TLIFE_DAT_BASE_URL, help="DAT/ras base URL")
+    parser.add_argument("--base-url", default=TLIFE_DAT_BASE_URL, help="DAT/ras/nas (brass) base URL")
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="drive the whole data path: mint → nas/v1/app/auth (swk) → fetch/dashboard → map",
+    )
+    parser.add_argument(
+        "--data-base-url", default=TLIFE_BASE_URL, help="SyncUP data base URL (t-life host, --full)"
+    )
+    parser.add_argument(
+        "--dashboard-endpoint",
+        default=TLIFE_EP_DASHBOARD,
+        help="dashboard endpoint path (--full)",
+    )
     parser.add_argument("--timeout", type=float, default=15.0, help="per-request timeout (s)")
     parser.add_argument("--show-token", action="store_true", help="print the raw id_token")
     parser.add_argument(
@@ -455,10 +706,10 @@ async def _amain(args: argparse.Namespace) -> int:
 
     if args.json:
         payload = dict(result)
-        if not args.show_token:
+        if not args.show_token and "id_token" in payload:
             payload["id_token"] = _redact(result["id_token"], keep=0)
             payload["sso_session_id"] = _redact(result["sso_session_id"])
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, default=str))
     else:
         print_summary(result, show_token=args.show_token)
     return 0
@@ -524,6 +775,44 @@ class _FakeMintSession:
     def post(self, url: str, **kwargs: Any) -> _FakeMintResponse:
         self.posted = {"url": url, **kwargs}
         return _FakeMintResponse(self._payload)
+
+
+class _FakeRoutedResponse:
+    """A fake aiohttp response with status + headers, for the full-chain self-test."""
+
+    def __init__(
+        self, status: int, payload: Any, headers: dict[str, str] | None = None
+    ) -> None:
+        self.status = status
+        self._payload = payload
+        self.headers = headers or {}
+
+    async def __aenter__(self) -> _FakeRoutedResponse:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
+
+    async def json(self, content_type: str | None = None) -> Any:
+        return self._payload
+
+    async def read(self) -> bytes:
+        return b""
+
+
+class _FakeRoutedSession:
+    """Routes POSTs by URL suffix to canned responses (full-chain self-test)."""
+
+    def __init__(self, routes: dict[str, _FakeRoutedResponse]) -> None:
+        self._routes = routes
+        self.hits: list[str] = []
+
+    def post(self, url: str, **kwargs: Any) -> _FakeRoutedResponse:
+        for suffix, resp in self._routes.items():
+            if url.endswith(suffix):
+                self.hits.append(suffix)
+                return resp
+        raise AssertionError(f"no fake route for {url}")
 
 
 def _self_test() -> int:
@@ -603,6 +892,105 @@ def _self_test() -> int:
     # The request actually hit ras/v3/token and carried a signed DatPop.
     assert session.posted["url"].endswith("/ras/v3/token"), session.posted
     assert session.posted["headers"].get("x-authorization"), "missing DatPop x-authorization"
+
+    # 4. drive the REAL full chain (mint → nas swk → dashboard → map) end-to-end
+    #    against a URL-routing fake transport, exercising async_nas_app_auth + the real
+    #    TLifeApiClient + map_dashboard. (DAT self-provision crypto is covered by
+    #    tests/test_tlife_dat.py; here a DAT is supplied so we skip the DH handshake.)
+    def _jwt_claims(claims: dict[str, Any]) -> str:
+        def seg(obj: dict[str, Any]) -> str:
+            return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+        return f"{seg({'alg': 'RS256'})}.{seg(claims)}.sig"
+
+    far = 4102444800  # 2100-01-01
+    access_jwt = _jwt_claims(
+        {"exp": far, "accountPicker": {"ban": "BAN123", "msisdn": "15551234567"}}
+    )
+    id_jwt = _jwt_claims({"exp": far, "nonce": "15551234567"})
+    swk_jwt = _jwt_claims({"exp": far, "amr": "swkr swk"})
+    dashboard_payload = {
+        "data": {
+            "syncupResponse": {
+                "devices": [{"id": "DEV1", "status": "ACTIVE", "model": "SD-7000T1"}],
+                "items": [
+                    {
+                        "thingType": "DRIVE",
+                        "thingId": "THING-1",
+                        "thingName": "Test Car",
+                        "deviceId": "DEV1",
+                        "hasLatitude": True,
+                        "latitude": 47.6,
+                        "hasLongitude": True,
+                        "longitude": -122.3,
+                        "hasLastUpdatedAt": True,
+                        "lastUpdatedAt": 1700000000000,
+                    }
+                ],
+            }
+        }
+    }
+    routed = _FakeRoutedSession(
+        {
+            "/ras/v3/token": _FakeRoutedResponse(
+                200,
+                {
+                    "id_tokens": [{"id_token.direct": id_jwt}],
+                    "sso_session_id": "SSO-ROLLED",
+                    "access_token": access_jwt,
+                    "sessionJWT": "SESSION-JWT",
+                    "user_id": "U-9",
+                },
+                headers={"session_number": "SESS-NUM-1"},
+            ),
+            "/nas/v1/app/auth": _FakeRoutedResponse(
+                200,
+                {
+                    "data": {
+                        "idTokens": [{"id_token.direct": swk_jwt}],
+                        "amrStatus": {
+                            "swkr": {"status": "completed"},
+                            "swk": {"status": "completed"},
+                        },
+                    }
+                },
+            ),
+            "/profile/v2/fetch/profile": _FakeRoutedResponse(
+                200, {}, headers={"x-kyobi-participantkey": "PKEY-1"}
+            ),
+            "/syncup/v3/auth/fetch/dashboard": _FakeRoutedResponse(200, dashboard_payload),
+        }
+    )
+    full = asyncio.run(
+        full_chain_from_material(
+            routed,
+            {
+                CONF_POP_PRIVATE_KEY: rsa_pem,
+                CONF_DH_PRIVATE_KEY: dh_pem,
+                CONF_DAT: "FAKE_DAT",
+                CONF_DAT_DEVICE_ID: "DEVID",
+                CONF_USER_ID: "U-9",
+                CONF_SSO_SESSION_ID: "SSO-9",
+            },
+            base_url="https://brass.invalid/",
+            data_base_url="https://data.invalid/",
+            dashboard_endpoint=TLIFE_EP_DASHBOARD,
+        )
+    )
+    assert full["ok"] is True, full
+    assert full["nas"]["amr_completed"] is True, full["nas"]
+    assert full["nas"]["token_amr"] == ["swkr", "swk"], full["nas"]
+    assert full["dashboard"]["ok"] is True, full["dashboard"]
+    assert full["dashboard"]["vehicle_count"] == 1, full["dashboard"]
+    veh = next(iter(full["dashboard"]["vehicles"].values()))
+    assert veh["has_location"] and veh["latitude"] == 47.6, veh
+    # every hop was actually exercised through the integration's own code.
+    assert set(routed.hits) >= {
+        "/ras/v3/token",
+        "/nas/v1/app/auth",
+        "/profile/v2/fetch/profile",
+        "/syncup/v3/auth/fetch/dashboard",
+    }, routed.hits
 
     print("self-test OK")
     return 0
