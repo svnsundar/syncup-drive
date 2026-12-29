@@ -26,6 +26,7 @@ from custom_components.syncup_drive.config_flow import (
 )
 from custom_components.syncup_drive.const import (
     AUTH_TLIFE_POP,
+    AUTH_TLIFE_RELAY,
     CONF_AUTH_MODE,
     CONF_DAT,
     CONF_DAT_DEVICE_ID,
@@ -33,12 +34,15 @@ from custom_components.syncup_drive.const import (
     CONF_MODE,
     CONF_POP_PRIVATE_KEY,
     CONF_REDACT_COORDINATES,
+    CONF_RELAY_STRATEGY,
+    CONF_RELAY_URL,
     CONF_SCAN_INTERVAL,
     CONF_SSO_SESSION_ID,
     CONF_TOKEN,
     CONF_USER_ID,
     DOMAIN,
     MODE_TLIFE_API,
+    RELAY_STRATEGY_DATA,
 )
 from custom_components.syncup_drive.tlife_auth import (
     IdTokenResult,
@@ -335,6 +339,65 @@ class TestConfigFlow:
         assert captured["rsa"] == rsa_pem  # stored key reused (cnf stays stable)
         assert entry.data[CONF_TOKEN] == "fresh-id"
         assert entry.data[CONF_SSO_SESSION_ID] == "fresh-sso"
+
+    def test_relay_setup_creates_entry(self, hass, monkeypatch) -> None:
+        async def _reachable(session, base, **kwargs):
+            return True
+
+        monkeypatch.setattr(cf, "async_relay_reachable", _reachable)
+        flow = _make_flow(hass)
+        res = asyncio.run(
+            flow.async_step_user(
+                {
+                    CONF_RELAY_URL: "http://127.0.0.1:8787",
+                    CONF_RELAY_STRATEGY: RELAY_STRATEGY_DATA,
+                    CONF_SCAN_INTERVAL: 90,
+                }
+            )
+        )
+        assert res["type"] == "create_entry"
+        data = res["data"]
+        assert data[CONF_MODE] == MODE_TLIFE_API
+        assert data[CONF_AUTH_MODE] == AUTH_TLIFE_RELAY
+        assert data[CONF_RELAY_URL] == "http://127.0.0.1:8787"
+        assert data[CONF_RELAY_STRATEGY] == RELAY_STRATEGY_DATA
+        assert data[CONF_SCAN_INTERVAL] == 90
+        # A device key is generated (used for the token-strategy PoP).
+        assert "BEGIN" in data[CONF_POP_PRIVATE_KEY]
+        # No T-Mobile credentials/session are stored for the relay path.
+        assert CONF_SSO_SESSION_ID not in data
+        assert CONF_PASSWORD not in data
+
+    def test_relay_unreachable_maps_error(self, hass, monkeypatch) -> None:
+        from custom_components.syncup_drive.api import SyncUpDriveConnectionError
+
+        async def _down(session, base, **kwargs):
+            raise SyncUpDriveConnectionError("refused")
+
+        monkeypatch.setattr(cf, "async_relay_reachable", _down)
+        flow = _make_flow(hass)
+        res = asyncio.run(
+            flow.async_step_user({CONF_RELAY_URL: "http://127.0.0.1:9999"})
+        )
+        assert res["type"] == "form"
+        assert res["step_id"] == "user"
+        assert res["errors"]["base"] == "relay_unreachable"
+
+    def test_relay_bad_secret_maps_error(self, hass, monkeypatch) -> None:
+        from custom_components.syncup_drive.api import SyncUpDriveAuthError
+
+        async def _forbidden(session, base, **kwargs):
+            raise SyncUpDriveAuthError("forbidden")
+
+        monkeypatch.setattr(cf, "async_relay_reachable", _forbidden)
+        flow = _make_flow(hass)
+        res = asyncio.run(
+            flow.async_step_user(
+                {CONF_RELAY_URL: "http://127.0.0.1:8787", "relay_auth_token": "wrong"}
+            )
+        )
+        assert res["type"] == "form"
+        assert res["errors"]["base"] == "relay_auth"
 
     def test_options_flow(self, hass) -> None:
         entry = ConfigEntry(entry_id="o1", data={CONF_MODE: MODE_TLIFE_API})

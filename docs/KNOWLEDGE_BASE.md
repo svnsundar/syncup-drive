@@ -54,6 +54,97 @@ What is **proven live**, what is **not**, and the decisive open questions are in
 [§9](#9-proven--unproven--open-questions). Do not re-derive anything in §4/§6; those are
 proven and implemented.
 
+**Forward path now in code (2026-12-28):** the **app-host relay** — letting the real
+T-Life app on a donor phone mint the `swk` tokens and relaying them to HA — is
+implemented end to end as a new auth mode (`AUTH_TLIFE_RELAY`): a standalone local relay
+service (scratchpad, never committed) plus HA's consumer side
+(`relay_client.py`, config-flow + wiring), with offline tests. **Proven live 2026-12-28**
+on the donor phone (TCL T807W): the relay captured the real app's live token + dashboard
+and the integration's `map_dashboard` produced the actual vehicle (data strategy). In the
+same run the DRIVE dashboard was seen returning **200 with a non-`swk` id_token**, so the
+`swk` requirement in §8b is conditional, not hard (see the §8b live-finding note). See
+[`APPHOST_RELAY.md`](APPHOST_RELAY.md) and §9 question #2(C).
+
+**CORRECTION (2026-12-29): entitlement is NOT device-bound — it is the login 2FA, which is
+device-agnostic. The fully-headless path is reopened.** The maintainer confirms T-Life
+installs and works **fully on any Android device** after a plain login (no per-device/SIM/
+hardware limit). This is consistent with our evidence (DAT key is *software*, not keystore;
+the SIM/EAP-AKA DAT path is unused for data — confirmed in the newly obtained **unpacked
+T-Life 10.1.2** tree, see §10). So the earlier "phone-free is blocked / only same-device DAT
+for data" framing was **too pessimistic**: the data DAT is the L&E self-provisioned one, and
+what *entitles* it is simply **completing the login's 2nd factor**, which binds the session/
+`sso` to whichever DAT did the `ras/v3/token` password grant. Re-reading the 12.6.1
+`cap/flows.mitm` login: `ras/v3/token` (password) → `ivs/v1/meta` → a **NokNok webview**
+`account.t-mobile.com/sap/v2/actions` (loads `nnlappsdk-9.2.0`) → `eui/v1/initSession/sendOtp/
+verifyOtp` (SMS OTP) → `ams/v1/sdk-form-submit` 302 `localhost?access_token={sso}`. That 2FA
+is just SMS run by a web page — device-agnostic — so a headless HA login is a **solvable
+2FA-binding problem, not a wall** (past stalls were protocol details: headless `eui` reached
+`verifyOtp 200` but bound to the wrong session; a cold browser → `defaultError`).
+
+**LEAD RESOLVED (2026-12-29) — `bas/v3` is NokNok FIDO UAF (biometric device-auth), NOT a
+fresh-device SMS login; it does not by itself defeat the entitlement wall.** Static RE of the
+unpacked 10.1.2 `bassdk`/`bas`/`com.noknok` + a read of `flows.mitm` (no live calls) settled
+it:
+- `bas/v3/*` wraps NokNok `AppSDK2` UAF. `bas/v3/reg/*` = enroll a device authenticator;
+  `bas/v3/auth/*` = authenticate with an enrolled one (the `push_bio`/`fpt` 2nd factors).
+  Authenticator = Android-KeyStore key + fingerprint matcher, EC **P-256**, attestation
+  **BASIC_SURROGATE** (self-signed — *crypto is reproducible in Python*, no HW attestation).
+- **It is gated behind an already-completed login.** `bas/v3/reg/init` (`bas/i.java`)
+  **requires** an `sso_session_id` + `UserInfo`; `reg/finish[/code]` (`bas/o.java`) carries a
+  NokNok UAF assertion and has **no OTP/SMS field** — the `/code` suffix = OAuth
+  `response_type=code`, **not** an SMS code (my original reading was wrong). `bas/v3/auth`
+  needs a prior registration. There is **no `sms_temp_pin`/OTP handling anywhere in native
+  asdk** — SMS 2FA is only the account.t-mobile.com webview/eui flow. `flows.mitm` contains
+  **zero** bas/v3 calls (the account logged in via SMS/eui). So bas is a *return-login*
+  convenience, not selectable as a bootstrap, and offers no brass-native SMS path.
+- **One genuinely new, untried candidate it opens** (bas/v3 is entirely on **brass**, so it
+  dodges the brass↔account bridge that killed eui): (1) bootstrap once — eui SMS login →
+  completed sso → `bas/v3/reg` **HA's own software (surrogate) authenticator** authed by
+  **HA's DAT**; (2) steady state, fully phone-free — `ras/v3/token`(pw) → `validate_2nd_factor`
+  → `bas/v3/auth` with HA's authenticator → sso bound to HA's DAT → mint → data.
+- **PROBE RUN (2026-12-29, live, 1 brass call) — GATE CLEARED.** `bas/v3/reg/init` POSTed with
+  HA's own freshly self-provisioned DAT + brass DatPop (hex, 4-header `signPostWithPop`) + a
+  real eui-verified sso returned **HTTP 400 `Missing_Param: "message"`** — a NokNok
+  *handler* error, **not** a gateway `401/403`. So brass **accepts HA's self-provisioned DAT +
+  PoP on this endpoint** (the eui↔brass wall that killed data-poll does **not** apply here).
+  What it does **not** yet prove: the handler rejected on the empty placeholder `message`
+  *before* validating `sso_session_id`, so sso-bind is unconfirmed; and entitlement needs a
+  real UAF registration `message` (= build the authenticator). Lead upgraded from "unproven
+  hinge" to **"gate open — build the surrogate authenticator to send a real UAF `message`,
+  then test sso-bind + whether the completed reg entitles the DAT for data."** App-host relay
+  stays the shipped data path until that is proven. See §9 Q#4 and §10; full notes + the probe
+  (`bas_reg_init_probe.py`, secret workspace) in the session handoff file.
+- **SURROGATE AUTHENTICATOR BUILT (2026-12-29, offline-verified, no new live calls).** Pure-Python
+  FIDO-UAF v1.0 software authenticator (`bas_uaf_authenticator.py`, secret workspace) reproduces
+  the NokNok `KsUafAuthenticatorKernel` **BASIC_SURROGATE** path: label `NNL_KS_SFT_UAF`, AAID
+  `4e4e#4013`, EC **P-256** (UAF_ALG_SIGN_SECP256R1_ECDSA_SHA256_**RAW**), pubkey ECC_X962_RAW,
+  self-signed KRD (`TAG_UAFV1_REG_ASSERTION`→`KRD`+`BASIC_SURROGATE{SIGNATURE}`), plus the exact
+  NokNok `message` envelope (`AppSDK2.initOperation(REG)` for reg/init; `process()` for finish).
+  The crypto core is **native** (`libakuaf.so`) so it is implemented to UAF v1.0 spec; a few
+  byte knobs the native lib/server own (ASSERTION_INFO authenticatorVersion, whether
+  TAG_FINAL_CHALLENGE is the hash, counter endianness) are spec-default + documented, and only
+  live acceptance (or a captured reg) can confirm them. Full-registration harness
+  `bas_reg_probe.py` drives self-provision→sso→reg/init(real envelope)→decode UAF request→
+  surrogate assertion→reg/finish[/code]; both offline self-tests pass. **Next (needs a fresh sso):**
+  run `bas_reg_probe.py --live --sso-file sso.json` (or `--init-only` first, the cheap gate: does
+  reg/init's policy accept AAID `4e4e#4013`?). The two real unknowns the live run decides: (1) does
+  the server policy accept our self-chosen surrogate AAID, and (2) does a completed reg entitle the
+  DAT for data.
+- **LIVE REG/INIT RUN 2026-12-29 — reached the NokNok FIDO server; stopped at a server-side 4408.**
+  The headless path is reachable **all the way through the BAS gateway**: DAT + brass DatPop + sso +
+  every required param + the real NokNok init envelope are all ACCEPTED (errors advanced
+  `message`→`trans_id`→server). Two body fixes found live: the field is **`trans_id`** (not
+  `transaction_id`, `ConstantsAndKeys.TRANSACTION_ID`) and **`biometryType` must be `FingerPrint`/
+  `FaceId`** (not "none"); production facetID `android:apk-key-hash:muRYuiBpncE8ZM8xtR1YCL029Vs`
+  (genuine CN=T-Mobile v3 signer) wired in. Final wall: `bas/v3/reg/init` → HTTP 400
+  `biometrics_server_init_reg_error`, `nok_nok_status_code: 4408`, **stable across facetID +
+  biometryType variants** ⇒ not our bytes but a NokNok-MFAS server precondition. Leading
+  hypothesis (error name + the `UserInfo.f()` bio-enabled guard in `bas/i.java`): **the account/
+  session must already have biometric sign-in enabled in T-Life**. **Next (no more blind iteration):**
+  enable Face/Fingerprint sign-in in T-Life on the phone, bio-login once, capture a fresh sso from
+  THAT session, re-run `--init-only`. If still 4408 with bio on → lead closed (bas needs the native
+  bio bridge, like eui). App-host relay stays the shipped data path.
+
 ---
 
 ## 3. Repo & branch state (precise, as of 2026-12-27)
@@ -189,6 +280,115 @@ device-bound `fpt`/`push_bio` variants (no `sms_temp_pin`). Posting the **passwo
 - The SMS REST path (`eui/v1/*`) is clean HTTP but rides on the same Akamai/`SIDWeb`/
   `PKC` browser session, impractical to bootstrap in pure Python.
 
+> **CORRECTION (2026-12-29) — full analysis of today's capture `cap/flows-2026-12-29.mitm`
+> reopens this.** The eui SMS-OTP login is **more reproducible than the above says**, and
+> there is **no `ivs/v1/meta`** in it (that is states ID-verification, unrelated). Findings:
+> (1) **The resume binding = `deviceStateManagementId`.** The password `ras/v3/token`
+> response's `web_view_url` already carries both `deviceStateManagementId` and `iamSessionId`;
+> `eui/v1/initSession` sends that dsmId and gets the SAME `iamSessionId` back — session is
+> created at the password step and resumed via dsmId. `isTrustedDevice:false` still resumes.
+> (2) Our earlier headless `initSession` fell to `chooseAuth` because it was **missing fields**
+> we now have: `flow:"actions"`, `flowIndicator:"login"`, `requirePin:true`, `fpClient`,
+> `dasTrackingId` (=`"das-"+`trans_id), + a fresh dsmId. (3) **Akamai does NOT gate the eui
+> API**: `initSession`/`sendOtp`/`verifyOtp`/`ams/v1/sdk-form-submit` all send **cookie `PKC`
+> only, never `_abck`** (Akamai only sets `_abck`; it isn't required back). (4) Exact shapes
+> captured for all four calls; `verifyOtp`→`{accessToken,tmobileid,…}`, `sdk-form-submit`
+> (3.9 KB)→302 `localhost?access_token={sso}`. **The ONE open unknown:** the `PKC` cookie —
+> a 3662-char CryptoJS `Salted__` AES blob, present on the first request, never `Set-Cookie`'d
+> (native/webview bootstrap state). If the eui API does not actually validate `PKC` (or it is
+> client-derivable), the headless SMS login is **open** with our brass DAT. Next: re-run the
+> headless login with the now-known initSession fields, first WITHOUT `PKC`, to test whether
+> `PKC` is required. Full detail in the session handoff note.
+>
+> **LIVE TEST RESULT (2026-12-29, password only).** Our `ras/v3/token` password step works
+> headlessly with our DAT and its `web_view_url` carries our own `deviceStateManagementId` +
+> `iamSessionId`. But `eui/v1/initSession` with our dsmId: **without `PKC` → HTTP 200 `action:
+> chooseAuth`** (a fresh web login, not a resume); **with the other phone's captured `PKC` →
+> HTTP 401**. So the resume is **gated by a session-valid `PKC`**, which is both required and
+> session-bound. The whole headless login is reproduced EXCEPT generating a session-valid `PKC`
+> — the native CryptoJS `Salted__` cookie set after the password step, before the webview, whose
+> generator is not in the decompiled Java or the server JS. **That PKC generation is now the single
+> precise blocker.** Next: static RE of the native PKC derivation (CryptoJS AES passphrase +
+> plaintext, likely wrapping clientPubKey/session), or Frida (packer-blocked before). Harness:
+> `eui_initsession_probe.py` (secret workspace).
+>
+> **PKC DECODED (2026-12-29) — mostly forgeable.** A cold-launch capture let us decode PKC. It is a
+> URL-encoded, per-session, **comma-separated composite session cookie** the account web app builds;
+> its CryptoJS parts decrypt with the **static passphrase `"lets avoid this problem again"`** (OpenSSL
+> `Salted__`, MD5 KDF, AES-256-CBC). Fields: `part0`=AES(**our clientPubKey**, pass); `SDK_VERSION`
+> `=11.21.5`; `EORGN=EAST`; `IAM_SESSION_ID`, `sessionJWT`, `iamSessionIdExpiryDateInUtc` (all from
+> OUR password step); `userEnteredInput`=AES(`{"msisdn":…}`, pass); `clientVerified` (98 opaque bytes —
+> unknown derivation); `MP_LANG/APP_VERSION/transId/deviceInfo`; and the **Akamai** `_abck/ak_bmsc/bm_sz`.
+> So PKC is reproducible from values we already have EXCEPT (1) `clientVerified` and (2) the embedded
+> Akamai cookies. **Next: forge a PKC with our session values (reusing captured `clientVerified` +
+> Akamai verbatim) and re-run `initSession`** — 200+resume ⇒ login OPEN; 401 ⇒ that field is the wall.
+> Passphrase + field order recorded in the handoff note.
+>
+> **FORGED-PKC LIVE TEST (2026-12-29) → `clientVerified` is the single wall.** Forged a PKC for our
+> own session (part0=AES(our pubkey), IAM_SESSION_ID/sessionJWT/expiry = ours, userEnteredInput=AES(our
+> msisdn), fresh transId/deviceInfo; `clientVerified` + Akamai reused verbatim). `eui/v1/initSession`
+> with it → **HTTP 401**. PKC IS server-validated (no PKC → chooseAuth; invalid PKC → 401). Every field
+> is reproduced EXCEPT **`clientVerified`** — a 98-byte session/device-bound token that is NOT in the app
+> (Java/smali/native), NOT in the sap/v2 SPA JS, and NEVER on the wire (no req/resp carries it). It is
+> computed only inside PKC by account.t-mobile.com's **main login SPA** (a bundle not captured even on a
+> cold launch), so it cannot be reproduced from what we have. ⇒ the entire headless eui login is
+> reproduced with our DAT except this one server-validated proof. **This is the precise, isolated wall;
+> app-host relay stays the shipped data path.** Options: capture the main SPA that builds clientVerified;
+> toggle-tests; or accept the wall. Harnesses `eui_initsession_probe.py` + `eui_forge_probe.py`.
+>
+> **RESOLVED (2026-12-29) — `clientVerified` is minted by an Akamai+reCAPTCHA-gated IAM web SDK;
+> irreducible wall.** Loaded the account.t-mobile.com/signin SPA in the browser (no creds) + searched
+> the app: the NATIVE app only WATCHES cookies + injects an `IAMAgent` JS bridge (it does NOT build
+> PKC). The signin SPA shares the same CryptoJS passphrase (`"lets avoid this problem again"`) +
+> `getClientPublicKey`/`aesEncrypt`, but the PKC composite labels (`clientVerified`/`EORGN`/
+> `userEnteredInput`) are in NO captured/fetched bundle. ⇒ PKC is assembled by a T-Mobile **IAM session
+> SDK (`SDK_VERSION 11.21.5`, `IAMAgent`)** that runs only inside a completed web-auth session, behind
+> Akamai (`_abck`) and **reCAPTCHA enterprise**. So `clientVerified` is a session/device-bound client
+> attestation from that SDK, server-validated (forged PKC → 401), and not reachable/reproducible
+> headlessly — by design. The whole headless eui login is reconstructed with our brass DAT EXCEPT this
+> one attestation. **Final: this is the irreducible wall; app-host relay stays the shipped DATA path.**
+
+### 5e. Canonical launch → SyncUP dashboard sequence (from the cold-launch capture, 2026-12-29)
+
+Full ordered trace of a real cold start through the vehicle dashboard (telemetry/analytics/static
+assets dropped). Three channels: **ASDK** (native `brass.account.t-mobile.com`, DAT + DatPop headers,
+no cookies), **okhttp** (the T-Life app gateway `t-life.t-mobile.com`, carries the minted id_token +
+SyncUP PoP), **webview** (`account.t-mobile.com` eui/sap, the only cookie-bearing channel: PKC + Akamai).
+
+- **Phase 0 — bootstrap (no identity):** DAT was REUSED (no `dat/v2/initRegistration|token` this run;
+  the 8-day DAT persists a cold start). okhttp fetches app config/flags: `cms/cdn/v1/appStartupConfig`
+  (force-update/maintenance/versions, CDN/S3, unauth), `digital-bff/common/eligibility/v1/features`,
+  `sales/engagement/v1/contextual-offers/search`, `home/satellitecoverage/v2/coverage`. The ASDK tries
+  **`AKAProtocolChallengeTask`** (EAP-AKA SIM auth) and it **FAILS** on the SIM-less donor ("no valid
+  SIM with carrier privileges," reported via `sdkq/v1/reporting`) → forces the web login. Akamai
+  `_abck/ak_bmsc/bm_sz` get seeded for `.t-mobile.com` via `www.t-mobile.com/self-service-content/authValues.json`.
+- **Phase 1 — password (ASDK):** `POST brass/ras/v3/token` (password grant, DAT-bearer + long DatPop)
+  → 200 MFA challenge: `web_view_url` carrying `deviceStateManagementId` + `iamSessionId` + `trans_id`
+  (session created, bound to the DAT).
+- **Phase 2 — web 2FA (webview, account.t-mobile.com):** `GET sap/v2/actions` (IAM SPA; PKC present) →
+  `POST adn/guest-auth/.../guest/v1/tokens` (SIDWeb guest token) → `POST eui/v1/initSession` (resumes
+  the brass session via deviceStateManagementId; **gated by the session-bound PKC/clientVerified**) →
+  `POST eui/v1/sendOtp` (SMS) → `POST eui/v1/verifyOtp` (RSA PIN → accessToken) → `POST ams/v1/sdk-form-submit`
+  → 302 `localhost?access_token={sso}`.
+- **Phase 3 — mint + profile (ASDK + okhttp):** `POST brass/ras/v3/token` (sso exchange, long DatPop) →
+  **1-hour id_token** with `tt=id_token`, **`amr=[password,sms_temp_pin]`**, `cnf`=device key. **NO
+  `ivs/v1/meta`, NO `nas/v1/app/auth` (swk) anywhere.** Then `ras/v3/getProfile` + okhttp
+  `launch/v1/universalId`, `profile/auth/fetch/profile/userProfile`, `profile/v2/fetch/profile`,
+  `digital-bff/.../account-details` → yields the **`x-kyobi-participantkey`**.
+- **Phase 4 — SyncUP data (okhttp/kyobi):** `POST syncup/v3/auth/devices/push/register/device` (400,
+  non-fatal) → `POST syncup/v3/auth/signalr/negotiate` (live channel) → **`POST syncup/v3/auth/fetch/dashboard`
+  → 200** (the vehicle data), then a repeating refresh loop (re-negotiate + fetch/dashboard + product-name).
+  The dashboard call is authed by: `authorization` = the **base login id_token** (amr password+sms_temp_pin,
+  cnf-bound — NOT swk), `x-auth-originator`, `session-id` = the ras/v3/token `session_number`,
+  **`x-kyobi-participantkey`**, and `x-authorization` = the **SyncUP-API PoP** (ehts
+  `Syncup-Product;service-transaction-id;activity-id;…;http-method;…;body`).
+
+**Two load-bearing facts this trace proves:** (1) **swk is OPTIONAL** — a completed-login base id_token
+(amr=[password,sms_temp_pin]) polls `fetch/dashboard` with no `nas/v1/app/auth`; (2) the integration
+already reproduces every arrow — DAT → password → sso → base id_token → participantKey → SyncUP PoP →
+dashboard — EXCEPT Phase 2's webview resume (the PKC/clientVerified wall, §5d). AKA (Phase 0) is the
+SIM-only shortcut that skips Phase 2 on a real-SIM phone.
+
 ---
 
 ## 6. Headless refresh chain (after a valid session is seeded)
@@ -222,6 +422,7 @@ along with their blueprint and `update_vehicle_state` service. The only service 
 | `auth.py` | `AuthConfig` + `SyncUpDriveAuthManager`: headless DAT + id_token refresh, persistence across restarts |
 | `config_flow.py` | guided setup: credentials → self-provision → browser-assisted MFA (shows the sign-in URL, takes the pasted `localhost` redirect) → finalize; plus reauth + options |
 | `tlife.py` | `TLifeApiClient`: POSTs `fetch/dashboard`, maps DRIVE "things" → `VehicleState` |
+| `relay_client.py` | **App-host relay** consumer (`AUTH_TLIFE_RELAY`): `TLifeRelayClient` (`data`/`token`/`auto` strategies), `RelayAuthManager` (feeds `TLifeApiClient` the relayed swk token + session), token/dashboard/health fetch helpers. HA-free leaf. See [`APPHOST_RELAY.md`](APPHOST_RELAY.md) |
 | `api.py` | generic REST client + `endpoint_profile` parser (legacy `bearer`/`oauth2` path; present + tested but **not** wired into the guided flow) |
 | `const.py` | hosts, endpoints, `CONF_*`, `AUTH_*`, diagnostics redaction sets |
 | `coordinator.py`, `__init__.py` | coordinator + setup wiring + `refresh` service |
@@ -275,6 +476,45 @@ are now **implemented and the PoP/ehts are byte-verified** against the capture:
   adds the `x-kyobi-*` identity set + `x-kyobi-childsessionid`.
 
 ### 8b. The `swk` upgrade — now fully wired (2026-12-28)
+
+> **LIVE FINDING 2026-12-28 (donor-phone capture) — `swk` is OPTIONAL for the DRIVE
+> data path, not required.** A fresh real-app login on the donor phone (same build
+> 12.6.1/164849, owner's account) polled `POST syncup/v3/auth/fetch/dashboard` → **200**
+> with the **base** id_token (`amr=[password, sms_temp_pin]`, `token_type=id_token`,
+> `cnf`-bound) and made **no `nas/v1/app/auth` call at all**. The original capture
+> (`cap/flows.mitm`) *did* do the nas upgrade and used an `amr=[…, swk]` token — so both
+> an swk and a non-swk id_token are accepted on the dashboard (both 200). ⇒ The "rejects
+> 401 without swk" claim below is **contradicted**: the swk upgrade is conditional
+> (device-trust / feature-gated), not a hard gate for DRIVE telemetry. The
+> `async_nas_app_auth` machinery stays (valid when the app *does* swk, harmless
+> otherwise), but a completed-login base id_token appears sufficient. **Lead for the
+> headless path:** if a headless-minted id_token carries `amr=[password, sms_temp_pin]`,
+> it may poll the dashboard directly — worth a dedicated live test (the swk/entitlement
+> wall in §9 may not actually block DRIVE data). The app-host relay captures whichever
+> token the app currently uses, so it is unaffected either way.
+>
+> **The real hard wall is the PoP↔`cnf` binding (also live 2026-12-28).** Replaying the
+> dashboard call with the relayed (app-`cnf`-bound) token but an **HA-signed** PoP returns
+> `400 "PoP token is either invalid or has expired"` — the gateway verifies the PoP
+> signature against the token's `cnf`, which is the app's in-keystore key. So HA can never
+> sign a valid PoP for a relayed token: the relay's **`data`** strategy (serve the app's
+> own signed-and-cached dashboard) is the only viable one; the **`token`** strategy is
+> dead. This same binding is why phone-free DATA is likely still blocked even though `swk`
+> isn't required — a headless-minted id_token is `cnf`-bound to HA's key, but the *mint*
+> works, so the open question is only whether a headless base id_token's PoP (HA's key,
+> matching its own `cnf`) is accepted; worth the dedicated test noted above.
+>
+> **LEAD TESTED 2026-12-29 — phone-free data is still BLOCKED (DAT-entitlement gate).**
+> Ran the full headless path against the live gateway with a fresh captured `sso`
+> (donor re-login, blocked so the `sso` stayed unconsumed): self-provisioned HA DAT →
+> minted a base id_token (correct `amr=[password, sms_temp_pin]`, HA-key `cnf`) → polled
+> `profile/v2/fetch/profile`. Result: **401** (not the relayed-token `400 "PoP invalid"`).
+> The 400→401 shift is decisive: HA's own-key PoP now **validates** (bind-check passes),
+> but the **token is rejected at the authorization layer** — i.e. the data gateway
+> enforces that the token's DAT completed the account's native login. Our self-provisioned
+> DAT mints fine (lenient) but is **not entitled** for data. ⇒ `swk` optional did **not**
+> open phone-free data; the real wall is the DAT-must-have-logged-in binding (§9 Q#4,
+> prior sessions). The app-host relay remains the viable path (the app's DAT is entitled).
 
 **The SyncUP gateway rejects (401) the raw `ras/v3/token` id_token.** The data calls use a
 **device-key-attested** id_token whose `amr` includes **`swk`**, minted by a further call
@@ -420,6 +660,14 @@ fires it inside the single pre-roll window is rebuilt at
    the app's sso-mint — **proven to work (#1)** but needs the instrumented app and is not a
    normal-user flow. C is the only path with no known blocker; the open work is making it
    practical (e.g. a documented one-time capture, or a lighter interception than full MITM).
+   **The app-host relay (2026-12-28) is C productised, and PROVEN LIVE:** a donor phone
+   (TCL T807W) runs the app and a local relay serves its decoded dashboard to HA
+   (`AUTH_TLIFE_RELAY`); the integration's `map_dashboard` produced the real vehicle via the
+   **`data`** strategy. The PoP↔`cnf` question is **answered: the gateway bind-checks** (an
+   HA-signed PoP → `400 "PoP token invalid"`), so the `token` strategy is dead and `data` is
+   the only one (and the default). Operational cost: `data` is only as fresh as the app's own
+   polling, so the donor must keep the T-Life DRIVE screen foregrounded/awake. See
+   [`APPHOST_RELAY.md`](APPHOST_RELAY.md).
 3. **Reconcile the password endpoint** (§5c): app uses `ras/v3/token`+long PoP; integration
    uses `ras/v3/code`+4-header. Confirm whether HA must use `ras/v3/code`.
 4. **(NEW — the data-path frontier) How is a DAT *authorized* for `nas/v1/app/auth` (swk)?**
@@ -825,6 +1073,8 @@ contain secrets — treat like passwords.
 | Patched/re-signed T-Life 12.6.1 split APKs + keystore | `/media/sundar/…/tlife-work/fast/` (`final/`, `objwork/`; `key.jks`, storepass `android`, cert sha256 `7a72b745…`) | NSC swapped to trust a user CA; used for the decrypting capture. |
 | T-Life APK splits (native libs: `libobleffycjl.so`, `libfrida-detector.so`, `libTMXProfiling*`) | `/media/sundar/…/tlife-work/fast/{com.tmobile.tuesdays.apk,config.arm64_v8a.apk,config.xxhdpi.apk}` | arm64 split holds the native libs. |
 | XAPK | repo root `T-Life_12.6.1_APKPure.xapk` (gitignored) | APKPure mirror. |
+| **Unpacked T-Life 10.1.2** (newer unpacked asdk) | `/media/sundar/…/tlife-work/tlife-10.1.2-from-device/` | **T-Life itself** (`com.tmobile.tuesdays` v10.1.2, pre-packer) pulled off a device + decompiled: `jadx/sources/` (Java), `apktool/` (smali + `assets/environment.json` with `Config.PROD.*` incl. the `bas/v3/*` auth endpoints), `apk/` (original), `README.md`, `DAT_ENTITLEMENT_FINDINGS.md`. **Not packed** — readable `bassdk`/`ras`/`datsdk`/`popsigning`. Preferred asdk reference (the standalone-drive tree above is older; 12.6.1 is packed). |
+| **Decompiled 12.6.1 shell** + jadx tool + extracted packer | `/media/sundar/…/tlife-work/tlife-12.6.1-src/` (jadx Java of the clear dex), `…/tlife-work/tools/jadx-dist/` (jadx 1.5.7), `…/tlife-work/obleffycjl/` (extracted `obleffycjl.szip` + `libobleffycjl.so`) | 12.6.1 app shell decompiled (asdk packed/absent). Packer is XXTEA + self-encrypting `libobleffycjl.so` (static unpack = 2-layer RE). |
 
 **Devices & box:** Pixel 7 "panther" (Android, **unrooted**, stock T-Life 12.6.1, **not
 debuggable** — no `run-as`/adb backup, so adb can't read T-Life storage; the patched
@@ -840,8 +1090,9 @@ scratchpad on `/`).
 ## 11. Standing conventions
 
 - **Never commit** `flows.mitm`, tokens, DATs, `sso_session_id`/`user_id`, device UIDs,
-  real IMEI, VINs, GPS, app bundles, or raw captures. Analysis scripts live in the
-  session scratchpad, not the repo. Structure and local paths only in committed docs.
+  real IMEI, VINs, GPS, app bundles, or raw captures. Analysis **and capture/relay**
+  scripts (e.g. the app-host relay, which handles live tokens) live in the session
+  scratchpad, not the repo. Structure and local paths only in committed docs.
 - Live calls to `brass.account.t-mobile.com` use the owner's **own** account for
   interop — allowed, but **minimize** them; repeated password attempts get throttled
   (`408 Request Timeout` / rate-limit). Space them out; prefer the isolated mint probe
@@ -862,6 +1113,7 @@ scratchpad on `/`).
 | **this file** | overview, status, repo/branch state, auth-model summary, login wall, open questions, local workspace, conventions |
 | [`TLIFE_RECON_FINDINGS.md`](TLIFE_RECON_FINDINGS.md) | backend hosts, the `syncup/v3/auth/*` endpoint table, two-app architecture, historical recon & dead ends |
 | [`TLIFE_SELFPROVISION_HANDOFF.md`](TLIFE_SELFPROVISION_HANDOFF.md) | the proven DAT + PoP crypto spec (DH group, KDF, `Device_Attributes`, both PoP flavors) |
+| [`APPHOST_RELAY.md`](APPHOST_RELAY.md) | the app-host relay forward path: rationale, PoP↔`cnf` caveat, relay endpoint contract, donor-phone + HA setup |
 | [`API_DISCOVERY.md`](API_DISCOVERY.md) | how to capture your own T-Life session and redact it (RE/developer toolkit) |
 | [`../README.md`](../README.md) | user-facing install + entities |
 

@@ -3,11 +3,14 @@
     "step": {
       "user": {
         "title": "T-Mobile SyncUP DRIVE",
-        "description": "Two ways to connect. Preferred: paste a captured T-Life session (the access_token JSON from the …?access_token=… sign-in redirect, or just the sso_session_id/user_id) — Home Assistant generates its own device key, registers it with T-Mobile, and starts polling, with no password or browser step. Otherwise leave that blank and enter your T-Mobile ID + password to sign in here. Your password is used once and never stored.",
+        "description": "Three ways to connect. Preferred: paste a captured T-Life session (the access_token JSON from the …?access_token=… sign-in redirect, or just the sso_session_id/user_id) — Home Assistant generates its own device key, registers it with T-Mobile, and starts polling, with no password or browser step. Or enter your T-Mobile ID + password to sign in here (used once, never stored). Or, if you run the app-host relay on a donor phone, enter its URL below and leave the other fields blank.",
         "data": {
           "captured_session": "Captured session (access_token JSON or redirect URL) — optional",
           "username": "T-Mobile ID (phone number or email)",
           "password": "Password",
+          "relay_url": "App-host relay URL (e.g. http://127.0.0.1:8787) — optional",
+          "relay_strategy": "Relay strategy",
+          "relay_auth_token": "Relay shared secret — optional",
           "name": "Entry name",
           "scan_interval": "Polling interval (seconds)"
         }
@@ -33,7 +36,9 @@
       "invalid_auth": "Sign-in failed. Check your T-Mobile ID and password.",
       "missing_credentials": "Enter both your T-Mobile ID and password.",
       "invalid_redirect": "That doesn't look like the https://localhost?... address. After signing in, copy the full URL from the browser's address bar and paste it here.",
-      "mfa_incomplete": "Couldn't finish sign-in from that URL. Make sure verification completed in the browser, then copy the latest https://localhost?... URL and paste it again."
+      "mfa_incomplete": "Couldn't finish sign-in from that URL. Make sure verification completed in the browser, then copy the latest https://localhost?... URL and paste it again.",
+      "relay_unreachable": "Couldn't reach the app-host relay at that URL. Make sure the relay service is running on the donor phone's host and the URL is correct.",
+      "relay_auth": "The app-host relay rejected the request. Check the relay shared secret."
     },
     "abort": {
       "already_configured": "This T-Mobile account is already set up.",
@@ -49,6 +54,15 @@
           "scan_interval": "Polling interval (seconds)",
           "redact_coordinates": "Redact coordinates and addresses in diagnostics"
         }
+      }
+    }
+  },
+  "selector": {
+    "relay_strategy": {
+      "options": {
+        "data": "Data cache (key-free; app's last dashboard)",
+        "token": "Token poll (HA signs with its own key)",
+        "auto": "Auto (prefer data cache, fall back to token)"
       }
     }
   },

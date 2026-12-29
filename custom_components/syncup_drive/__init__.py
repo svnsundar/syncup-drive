@@ -22,6 +22,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .auth import AuthConfig, SyncUpDriveAuthManager
 from .const import (
     AUTH_TLIFE_POP,
+    AUTH_TLIFE_RELAY,
     CONF_AUTH_MODE,
     CONF_BASE_URL,
     CONF_DAT,
@@ -32,6 +33,9 @@ from .const import (
     CONF_KYOBI_DEVICE_ID,
     CONF_ORIGINATOR_TOKEN,
     CONF_POP_PRIVATE_KEY,
+    CONF_RELAY_AUTH_TOKEN,
+    CONF_RELAY_STRATEGY,
+    CONF_RELAY_URL,
     CONF_REQUEST_TIMEOUT,
     CONF_SCAN_INTERVAL,
     CONF_SESSION_ID,
@@ -41,6 +45,8 @@ from .const import (
     CONF_USER_ID,
     CONF_VEHICLES_ENDPOINT,
     CONF_VERIFY_SSL,
+    DEFAULT_RELAY_STRATEGY,
+    DEFAULT_RELAY_URL,
     DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_VERIFY_SSL,
@@ -165,8 +171,43 @@ async def async_setup_entry(
         update_interval=timedelta(seconds=scan_interval),
     )
 
+    auth_mode = str(_get_setting(entry, CONF_AUTH_MODE, AUTH_TLIFE_POP))
+    session = async_get_clientsession(hass, verify_ssl=verify_ssl)
+
+    if auth_mode == AUTH_TLIFE_RELAY:
+        # App-host relay mode: a local service (fed by the real T-Life app on a donor
+        # phone) supplies the live swk token / decoded dashboard. HA polls it; it never
+        # mints, so no sso_session / DAT material is used here. See docs/APPHOST_RELAY.md.
+        from .relay_client import TLifeRelayClient
+
+        coordinator._api_client = TLifeRelayClient(
+            session,
+            relay_url=str(_get_setting(entry, CONF_RELAY_URL, DEFAULT_RELAY_URL)),
+            strategy=str(_get_setting(entry, CONF_RELAY_STRATEGY, DEFAULT_RELAY_STRATEGY)),
+            auth_token=(
+                str(_get_setting(entry, CONF_RELAY_AUTH_TOKEN, "") or "").strip() or None
+            ),
+            pop_private_key_pem=(
+                str(_get_setting(entry, CONF_POP_PRIVATE_KEY, "") or "").strip() or None
+            ),
+            kyobi_device_id=(
+                str(_get_setting(entry, CONF_KYOBI_DEVICE_ID, "") or "").strip() or None
+            ),
+            base_url=base_url,
+            dashboard_endpoint=dashboard_endpoint,
+            static_headers=headers,
+            timeout=timeout,
+            verify_ssl=verify_ssl,
+        )
+        await coordinator.async_config_entry_first_refresh()
+        entry.runtime_data = coordinator
+        _async_register_services(hass)
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+        return True
+
     auth_config = AuthConfig(
-        mode=str(_get_setting(entry, CONF_AUTH_MODE, AUTH_TLIFE_POP)),
+        mode=auth_mode,
         token=str(_get_setting(entry, CONF_TOKEN, "") or "").strip() or None,
         pop_private_key_pem=(
             str(_get_setting(entry, CONF_POP_PRIVATE_KEY, "") or "").strip() or None
@@ -205,7 +246,6 @@ async def async_setup_entry(
         timeout=timeout,
         verify_ssl=verify_ssl,
     )
-    session = async_get_clientsession(hass, verify_ssl=verify_ssl)
     coordinator._api_client = TLifeApiClient(
         session,
         auth_manager,
