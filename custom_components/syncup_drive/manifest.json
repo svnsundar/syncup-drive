@@ -8,5 +8,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/svnsundar/syncup-drive/issues",
   "requirements": ["PyJWT>=2.7.0", "cryptography>=41.0.0"],
-  "version": "0.2.11"
+  "version": "0.2.12"
 }
